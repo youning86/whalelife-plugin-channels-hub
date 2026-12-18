@@ -23,6 +23,7 @@ import {
   type HubImage,
   type HubInboundEvent,
   type HubIngestResult,
+  type HubOutboundImage,
   type HubOutboundInput,
   type HubOutboundPlan,
   type HubRecentEvent,
@@ -50,6 +51,7 @@ import {
   type NormalizedEvent,
 } from "./policy.ts";
 import { ChannelRouter } from "./router.ts";
+import { renderTextImages } from "./text-image.ts";
 
 type Logger = { info(message: string, detail?: unknown): void; warn(message: string, detail?: unknown): void; error(message: string, detail?: unknown): void };
 type HistoryEntry = { at: number; who: string; text: string; messageId?: string };
@@ -108,6 +110,8 @@ export type HubOptions = {
   random?: () => number;
   /** 父插件可选媒体服务：ASR（transcribe）与 TTS（synthesize）；由宿主可选服务绑定注入。 */
   media?: HubMediaServices;
+  /** 长回复转图片渲染函数（测试可注入；默认使用内置文字转 PNG 渲染器）。 */
+  renderImage?: (text: string) => Buffer[];
   /** 策略保存后通知子插件重新读取 permission；缺省不通知。 */
   onPolicyChanged?: (channels: ChannelId[]) => void;
 };
@@ -118,6 +122,7 @@ export class Hub {
   #logger: Logger | undefined;
   #now: () => number;
   #media: HubMediaServices | undefined;
+  #renderImage: ((text: string) => Buffer[]) | undefined;
   #onPolicyChanged: ((channels: ChannelId[]) => void) | undefined;
   #router: ChannelRouter;
   #adapters = new Map<string, HubAdapterView>();
@@ -136,6 +141,7 @@ export class Hub {
       videos: 0, files: 0, textFiles: 0, dropped: 0, recalled: 0,
     },
     tts: { requested: 0, synthesized: 0, failed: 0, noService: 0 },
+    image: { converted: 0, pages: 0, failed: 0 },
     reconnects: {} as Record<string, number>,
   };
   #recent: HubRecentEvent[] = [];
@@ -146,6 +152,7 @@ export class Hub {
     this.#logger = options.logger;
     this.#now = options.now ?? Date.now;
     this.#media = options.media;
+    this.#renderImage = options.renderImage;
     this.#onPolicyChanged = options.onPolicyChanged;
     this.#router = new ChannelRouter({ now: this.#now, random: options.random });
   }
@@ -481,28 +488,57 @@ export class Hub {
     if (!text.trim()) return { text };
     if (!CHANNEL_IDS.includes(input?.channel)) return { text };
     const policy = this.#policyFor(input.channel, input.account);
-    if (policy.ttsMode === "off") return { text };
+    let imageError = "";
+    // 长回复转图片：严格超过阈值（按 Unicode 字符数）时转成 PNG；成功则跳过 TTS，避免同时发长语音/长文本刷屏。
+    if (policy.longReplyToImage) {
+      const length = Array.from(text).length;
+      if (length > policy.longReplyToImageThreshold) {
+        try {
+          const pages = (this.#renderImage ?? renderTextImages)(text);
+          const images: HubOutboundImage[] = pages.map((buffer, index) => ({
+            mime: "image/png",
+            base64: buffer.toString("base64"),
+            filename: "reply" + (pages.length > 1 ? "-" + String(index + 1) : "") + ".png",
+          }));
+          if (images.length) {
+            this.#stats.image.converted += 1;
+            this.#stats.image.pages += images.length;
+            return {
+              text: policy.longReplyToImageKeepText ? text : "",
+              images,
+              imageApplied: true,
+            };
+          }
+        } catch (error: any) {
+          this.#stats.image.failed += 1;
+          imageError = String(error?.message ?? error).slice(0, 200);
+          this.#logger?.warn("长回复转图片失败，回退为普通文本/TTS 流程", { channel: input.channel, error: imageError });
+        }
+      }
+    }
+    const failedPlan = (plan: HubOutboundPlan): HubOutboundPlan => imageError ? { ...plan, imageError } : plan;
+    if (policy.ttsMode === "off") return failedPlan({ text });
     this.#stats.tts.requested += 1;
     const synthesize = this.#media?.synthesize;
     if (!synthesize) {
       this.#stats.tts.noService += 1;
-      return { text, ttsError: "未安装可用的 TTS 服务（zonos / voice）" };
+      return failedPlan({ text, ttsError: "未安装可用的 TTS 服务（zonos / voice）" });
     }
     try {
       const audio = await synthesize({ text });
       if (!audio || typeof audio.base64 !== "string" || !audio.base64) {
         this.#stats.tts.failed += 1;
-        return { text, ttsError: "TTS 服务未返回音频" };
+        return failedPlan({ text, ttsError: "TTS 服务未返回音频" });
       }
       const mime = typeof audio.mime === "string" && audio.mime.trim() ? audio.mime.trim().slice(0, 80) : "audio/wav";
       const keepText = policy.ttsMode === "voice_and_text";
       this.#stats.tts.synthesized += 1;
-      return { text: keepText ? text : "", voice: { mime, base64: audio.base64 }, ttsApplied: true };
+      return failedPlan({ text: keepText ? text : "", voice: { mime, base64: audio.base64 }, ttsApplied: true });
     } catch (error: any) {
       this.#stats.tts.failed += 1;
       const message = String(error?.message ?? error).slice(0, 200);
       this.#logger?.warn("父插件 TTS 合成失败，回退为文本回复", { channel: input.channel, error: message });
-      return { text, ttsError: message };
+      return failedPlan({ text, ttsError: message });
     }
   }
 
@@ -621,6 +657,7 @@ export class Hub {
         byReason: { ...this.#stats.byReason },
         media: { ...this.#stats.media },
         tts: { ...this.#stats.tts },
+        image: { ...this.#stats.image },
         reconnects: { ...this.#stats.reconnects },
         router: this.#router.stats(),
       },

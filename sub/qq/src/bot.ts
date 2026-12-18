@@ -369,21 +369,33 @@ export class QQClient {
     if (this.#stopped) throw new Error("QQ 子插件已停止");
     const text = stripSourceLabels(typeof plan?.text === "string" ? plan.text : String(message?.text ?? ""));
     const voice = plan?.voice && typeof plan.voice.base64 === "string" && plan.voice.base64 ? plan.voice : undefined;
-    if (!text.trim() && !voice) return;
+    const images = Array.isArray(plan?.images)
+      ? plan.images.filter((item) => item && typeof item.base64 === "string" && item.base64)
+      : [];
+    if (!text.trim() && !voice && !images.length) return;
     const target = parsePeer(message.peer);
     if (!target) throw new Error("peer 格式无效：" + message.peer + "（应为 direct:<QQ号> 或 group:<群号>[:<QQ号>]）");
-
+    const replyTo = !voice && typeof message.replyTo === "string" && message.replyTo && message.replyTo.length <= 64 ? message.replyTo : "";
+    let replyUsed = Boolean(voice);
     if (voice) {
       options.signal.throwIfAborted();
       await this.#call(target, [recordSegment("base64://" + voice.base64)]);
+    }
+    for (const image of images) {
+      options.signal.throwIfAborted();
+      const segments: Segment[] = [];
+      if (!replyUsed && replyTo) { segments.push({ type: "reply", data: { id: replyTo } }); replyUsed = true; }
+      segments.push({ type: "image", data: { file: "base64://" + image.base64 } });
+      await this.#call(target, segments);
     }
     if (!text.trim()) return;
     const chunks = splitText(text, MESSAGE_MAX_CHARS);
     for (let index = 0; index < chunks.length; index += 1) {
       options.signal.throwIfAborted();
       const segments: Segment[] = [];
-      if (!voice && index === 0 && typeof message.replyTo === "string" && message.replyTo && message.replyTo.length <= 64) {
-        segments.push({ type: "reply", data: { id: message.replyTo } });
+      if (!replyUsed && index === 0 && replyTo) {
+        segments.push({ type: "reply", data: { id: replyTo } });
+        replyUsed = true;
       }
       segments.push(textSegment(chunks[index]));
       await this.#call(target, segments);

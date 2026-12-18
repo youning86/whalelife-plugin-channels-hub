@@ -119,6 +119,7 @@ function telegramHarness(overrides: Record<string, any> = {}, options: { batches
       if (method === "getFile") return jsonResponse({ ok: true, result: { file_id: body.file_id, file_path: "photos/a.png", file_size: 128 } });
       if (method === "sendMessage") return jsonResponse({ ok: true, result: { message_id: 1000 + calls.length } });
       if (method === "sendAudio") return jsonResponse({ ok: true, result: { message_id: 2000 + calls.length } });
+      if (method === "sendPhoto") return jsonResponse({ ok: true, result: { message_id: 3000 + calls.length } });
       return jsonResponse({ ok: false, description: "unknown method" }, 404);
     }
     if (path.startsWith("/file/bot" + settings.botToken + "/")) return bytesResponse(PNG_1X1);
@@ -301,6 +302,40 @@ test("TelegramClient 出站 TTS：voice_only 用 sendAudio 上传 WAV，voice_an
   // 语音 + 文本：语音先发，文本不再重复引用
   await h.client.send({ channel: "hub-telegram", account: "default", peer: "direct:42", sessionId: "s", text: "原文本", deliveryId: "d2", replyTo: "10" } as any, { signal }, { text: "文字版", voice: { mime: "audio/wav", base64: "UklGRg==" }, ttsApplied: true });
   assert.equal(h.calls.filter((call) => call.method === "sendAudio").length, 2);
+  const textCall = h.calls.find((call) => call.method === "sendMessage");
+  assert.equal(textCall?.body?.text, "文字版");
+  assert.equal("reply_to_message_id" in (textCall?.body ?? {}), false);
+  h.client.stop();
+});
+
+test("TelegramClient 出站图片计划：sendPhoto multipart 上传，首张带引用，多页与文字版顺序正确", async () => {
+  const h = telegramHarness({}, { batches: [] });
+  const signal = new AbortController().signal;
+  await h.client.send(
+    { channel: "hub-telegram", account: "default", peer: "group:-1001:42", sessionId: "s", text: "原长文", deliveryId: "d", replyTo: "10" } as any,
+    { signal },
+    { text: "", images: [{ mime: "image/png", base64: "UklGRg==", filename: "reply-1.png" }, { mime: "image/jpeg", base64: "AAAA" }], imageApplied: true },
+  );
+  let photos = h.calls.filter((call) => call.method === "sendPhoto");
+  assert.equal(photos.length, 2);
+  assert.equal(photos[0].form!.get("chat_id"), "-1001");
+  assert.equal(photos[0].form!.get("reply_to_message_id"), "10");
+  const firstPhoto = photos[0].form!.get("photo") as File;
+  assert.ok(firstPhoto instanceof Blob);
+  assert.equal(firstPhoto.type, "image/png");
+  assert.equal(firstPhoto.name, "reply-1.png");
+  assert.equal(photos[1].form!.get("reply_to_message_id"), null, "第二页不重复引用");
+  assert.equal((photos[1].form!.get("photo") as File).name, "reply.jpg");
+  assert.equal(h.calls.some((call) => call.method === "sendMessage"), false);
+  // 图片 + 文字版：先图片（占引用），后文字（不重复引用）
+  await h.client.send(
+    { channel: "hub-telegram", account: "default", peer: "direct:42", sessionId: "s", text: "长文", deliveryId: "d2", replyTo: "10" } as any,
+    { signal },
+    { text: "文字版", images: [{ mime: "image/png", base64: "BBBB" }] },
+  );
+  photos = h.calls.filter((call) => call.method === "sendPhoto");
+  assert.equal(photos.length, 3);
+  assert.equal(photos[2].form!.get("reply_to_message_id"), "10");
   const textCall = h.calls.find((call) => call.method === "sendMessage");
   assert.equal(textCall?.body?.text, "文字版");
   assert.equal("reply_to_message_id" in (textCall?.body ?? {}), false);

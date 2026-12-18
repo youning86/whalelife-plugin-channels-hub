@@ -67,6 +67,12 @@ export type ChannelPolicy = {
   persona: string;
   /** 父插件出站 TTS：off 只用文本；voice_only 只发语音（合成失败回退文本）；voice_and_text 语音与文本都发。 */
   ttsMode: TtsMode;
+  /** 长回复转图片：Agent 回复超过 longReplyToImageThreshold 个字符时渲染成图片发送，主要用于防刷屏。 */
+  longReplyToImage: boolean;
+  /** 长回复转图片的字符阈值（50–5000）；按 Unicode 字符数计，严格超过才触发。 */
+  longReplyToImageThreshold: number;
+  /** 转成图片后是否同时发送文字版：false 只发图片，true 图片与文字都发。 */
+  longReplyToImageKeepText: boolean;
   allowUsers: string[];
   allowGroups: string[];
   denyUsers: string[];
@@ -138,12 +144,25 @@ export type HubMediaLimits = {
   maxAttachments: number;
 };
 
-/** 父插件出站处理结果：子插件只负责把 text / voice 按平台能力发出去。 */
+/** 父插件出站图片（长回复转图片）：PNG base64。 */
+export type HubOutboundImage = {
+  mime: string;
+  base64: string;
+  filename?: string;
+};
+
+/** 父插件出站处理结果：子插件只负责把 text / voice / images 按平台能力发出去。 */
 export type HubOutboundPlan = {
   text: string;
   voice?: { mime: string; base64: string };
+  /** 长回复转图片生成的多页 PNG；存在时子插件应按平台能力发送图片。 */
+  images?: HubOutboundImage[];
   ttsApplied?: boolean;
   ttsError?: string;
+  /** 是否已把长回复转为图片（true 时通常不再走 TTS）。 */
+  imageApplied?: boolean;
+  /** 转图片失败时的原因（已回退为普通文本/TTS 流程）。 */
+  imageError?: string;
 };
 
 export type HubOutboundInput = {
@@ -298,6 +317,16 @@ export type HubTtsStats = {
   noService: number;
 };
 
+/** 长回复转图片统计（父插件 prepareOutbound 时累计）。 */
+export type HubImageOutboundStats = {
+  /** 成功转成图片并返回给子插件的回复数。 */
+  converted: number;
+  /** 累计生成图片页数（长文本可能分多页）。 */
+  pages: number;
+  /** 渲染失败次数（失败时回退普通文本）。 */
+  failed: number;
+};
+
 export type HubStats = {
   total: number;
   dispatched: number;
@@ -306,6 +335,7 @@ export type HubStats = {
   byReason: Record<string, number>;
   media: HubMediaStats;
   tts: HubTtsStats;
+  image: HubImageOutboundStats;
   /** 各渠道账号进入 reconnecting 状态的次数；key 为 `<channel>:<account>`。 */
   reconnects: Record<string, number>;
   router: HubRouterStats;
@@ -365,7 +395,7 @@ export interface HubApi {
   ingest(event: HubInboundEvent): Promise<HubIngestResult>;
   /** 媒体消息两阶段处理：父插件在 ingest 返回 collect，子插件物化附件后 submit 由父插件统一处理。 */
   submit(input: HubSubmitInput): Promise<HubIngestResult>;
-  /** 出站文本先经过父插件的 TTS 策略；子插件按返回的 plan 发送文本/语音。 */
+  /** 出站文本先经过父插件的长回复转图片 / TTS 策略；子插件按返回的 plan 发送文本/语音/图片。 */
   prepareOutbound(input: HubOutboundInput): Promise<HubOutboundPlan>;
   reportAdapter(report: HubAdapterReport): Promise<void>;
   /** 平台撤回/删除事件：清理同渠道账号下该消息的待提交媒体票据与群历史条目。 */

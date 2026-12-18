@@ -691,6 +691,81 @@ test("可观测性统计：媒体/ASR 失败、TTS 成功/失败/无服务、重
   assert.equal(noServiceStatus.stats.tts.failed, 0);
 });
 
+test("长回复转图片：超过阈值渲染为 PNG（可多页），跳过 TTS；可配置仅图片或图片+文字；阈值按 Unicode 字符数", async () => {
+  const settings = settingsWith({
+    ttsMode: "voice_only", longReplyToImage: true, longReplyToImageThreshold: 50, longReplyToImageKeepText: false,
+  });
+  const synthCalls: string[] = [];
+  const hub = new Hub({
+    settings, now: () => NOW,
+    media: { synthesize: async (input) => { synthCalls.push(input.text); return { mime: "audio/wav", base64: "UklGRg==" }; } },
+  });
+  // 恰好等于阈值：不转图片，继续走原 TTS 流程
+  const exact = await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "direct:1", text: "字".repeat(50) });
+  assert.equal(exact.imageApplied, undefined);
+  assert.equal(exact.images, undefined);
+  assert.equal(exact.voice?.base64, "UklGRg==");
+  assert.equal(synthCalls.length, 1);
+  // 超过阈值 1 个字：转图片，不再走 TTS，默认只发图片
+  const over = "字".repeat(51);
+  const plan = await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "direct:1", text: over });
+  assert.equal(plan.imageApplied, true);
+  assert.equal(plan.text, "");
+  assert.equal(plan.voice, undefined);
+  assert.equal(synthCalls.length, 1, "转图片后不再调用 TTS");
+  assert.equal(plan.images?.length, 1);
+  assert.equal(plan.images?.[0].mime, "image/png");
+  assert.equal(plan.images?.[0].filename, "reply.png");
+  const png = Buffer.from(plan.images![0].base64, "base64");
+  assert.deepEqual([...png.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
+  // emoji 按 Unicode 字符数计（不是 UTF-16 长度）
+  const emoji = await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "direct:1", text: "😀".repeat(51) });
+  assert.equal(emoji.imageApplied, true);
+  const status = await hub.status();
+  assert.equal(status.stats.image.converted, 2);
+  assert.equal(status.stats.image.pages, 2);
+  assert.equal(status.stats.image.failed, 0);
+  assert.equal(status.stats.tts.requested, 1, "仅阈值内那条调用 TTS");
+
+  // 同时发送文字版 + 多页图片命名
+  const keepSettings = settingsWith({
+    ttsMode: "voice_only", longReplyToImage: true, longReplyToImageThreshold: 50, longReplyToImageKeepText: true,
+  });
+  const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
+  const keepHub = new Hub({ settings: keepSettings, now: () => NOW, renderImage: () => [fakePng, fakePng] });
+  const longText = "字".repeat(60);
+  const keep = await keepHub.prepareOutbound({ channel: "qq", account: "acc", peer: "direct:1", text: longText });
+  assert.equal(keep.imageApplied, true);
+  assert.equal(keep.text, longText);
+  assert.equal(keep.images?.length, 2);
+  assert.deepEqual(keep.images?.map((item) => item.filename), ["reply-1.png", "reply-2.png"]);
+  assert.equal(keep.voice, undefined);
+  // 默认关闭：再长的文本也保持原样
+  const offHub = new Hub({ settings: settingsWith(), now: () => NOW });
+  const off = await offHub.prepareOutbound({ channel: "qq", account: "acc", peer: "direct:1", text: "长".repeat(1000) });
+  assert.equal(off.images, undefined);
+  assert.equal(off.text.length, 1000);
+});
+
+test("长回复转图片渲染失败时回退普通文本/TTS 流程并记录 imageError 与失败统计", async () => {
+  const settings = settingsWith({
+    ttsMode: "off", longReplyToImage: true, longReplyToImageThreshold: 50, longReplyToImageKeepText: false,
+  });
+  const hub = new Hub({
+    settings, now: () => NOW,
+    renderImage: () => { throw new Error("渲染器坏了"); },
+  });
+  const text = "长".repeat(60);
+  const plan = await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "direct:1", text });
+  assert.equal(plan.imageApplied, undefined);
+  assert.equal(plan.images, undefined);
+  assert.equal(plan.text, text, "失败回退为原文");
+  assert.match(plan.imageError ?? "", /渲染器坏了/);
+  const status = await hub.status();
+  assert.equal(status.stats.image.converted, 0);
+  assert.equal(status.stats.image.failed, 1);
+});
+
 test("prepareOutbound：按渠道 ttsMode 调用 TTS；voice_only 只发语音语音，voice_and_text 保留文本；失败回退文本", async () => {
   const synthCalls: string[] = [];
   const media = {

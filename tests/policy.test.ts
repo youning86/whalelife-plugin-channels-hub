@@ -149,6 +149,23 @@ test("sanitizeSettings 支持账号级策略覆盖与人格路由；非法账号
   assert.equal(Object.keys(many.accounts.qq ?? {}).length, 20);
 });
 
+test("sanitizePolicy 长回复转图片默认关闭，阈值收敛到 50–5000，保留文字版开关独立", () => {
+  assert.equal(DEFAULT_POLICY.longReplyToImage, false);
+  assert.equal(DEFAULT_POLICY.longReplyToImageThreshold, 300);
+  assert.equal(DEFAULT_POLICY.longReplyToImageKeepText, false);
+  const low = sanitizePolicy({ longReplyToImage: true, longReplyToImageThreshold: 1, longReplyToImageKeepText: true });
+  assert.equal(low.longReplyToImage, true);
+  assert.equal(low.longReplyToImageThreshold, 50);
+  assert.equal(low.longReplyToImageKeepText, true);
+  assert.equal(sanitizePolicy({ longReplyToImageThreshold: 99999 }).longReplyToImageThreshold, 5000);
+  assert.equal(sanitizePolicy({ longReplyToImageThreshold: "abc" }).longReplyToImageThreshold, 300);
+  assert.equal(sanitizePolicy({ longReplyToImage: "yes" }).longReplyToImage, false);
+  const cloned = sanitizeSettings({ channels: { qq: { longReplyToImage: true, longReplyToImageThreshold: 120, longReplyToImageKeepText: true } } });
+  assert.equal(cloned.channels.qq.longReplyToImage, true);
+  assert.equal(cloned.channels.qq.longReplyToImageThreshold, 120);
+  assert.equal(cloned.channels.qq.longReplyToImageKeepText, true);
+});
+
 test("normalizeEvent 保留可选 quote/replyTo；decide 清洗卡/表情/撤回噪音", () => {
   const normalized = normalizeEvent({
     channel: "qq", kind: "group", account: "acc", conversationId: "g1", senderId: "u1", messageId: "m1",

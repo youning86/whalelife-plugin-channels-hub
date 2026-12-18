@@ -242,6 +242,41 @@ test("DiscordClient 出站 TTS：voice_only 以 multipart 上传语音文件；v
   assert.equal(h.calls.filter((call) => call.method === "POST").length, 3);
 });
 
+test("DiscordClient 出站图片计划：multipart 上传图片，首张带引用，多页与文字版顺序正确", async () => {
+  const h = discordHarness();
+  const signal = new AbortController().signal;
+  await h.client.send(
+    { channel: "hub-discord", account: "default", peer: "group:555:42", sessionId: "s", text: "原长文", deliveryId: "d", replyTo: "111222333" } as any,
+    { signal },
+    { text: "", images: [{ mime: "image/png", base64: "iVBORw0KGgo=", filename: "reply-1.png" }, { mime: "image/png", base64: "AAAA" }], imageApplied: true },
+  );
+  let posts = h.calls.filter((call) => call.method === "POST");
+  assert.equal(posts.length, 2);
+  const firstPayload = JSON.parse(String(posts[0].form?.get("payload_json")));
+  assert.deepEqual(firstPayload.message_reference, { message_id: "111222333", fail_if_not_exists: false });
+  assert.deepEqual(firstPayload.allowed_mentions, { parse: [] });
+  const firstFile = posts[0].form?.get("files[0]") as File;
+  assert.ok(firstFile instanceof Blob);
+  assert.equal(firstFile.type, "image/png");
+  assert.equal(firstFile.name, "reply-1.png");
+  const secondPayload = JSON.parse(String(posts[1].form?.get("payload_json")));
+  assert.equal("message_reference" in secondPayload, false, "第二页不重复引用");
+  assert.equal((posts[1].form?.get("files[0]") as File).name, "reply.png");
+  // 图片 + 文字版：先图片（占引用），后文字（不重复引用）
+  await h.client.send(
+    { channel: "hub-discord", account: "default", peer: "direct:555", sessionId: "s", text: "长文", deliveryId: "d2", replyTo: "111222333" } as any,
+    { signal },
+    { text: "文字版", images: [{ mime: "image/png", base64: "BBBB" }] },
+  );
+  posts = h.calls.filter((call) => call.method === "POST");
+  assert.equal(posts.length, 4);
+  const thirdPayload = JSON.parse(String(posts[2].form?.get("payload_json")));
+  assert.equal(thirdPayload.message_reference.message_id, "111222333");
+  assert.equal(posts[3].form, null);
+  assert.equal(posts[3].body.content, "文字版");
+  assert.equal("message_reference" in posts[3].body, false);
+});
+
 test("Discord Gateway 断线后 Resume：保留 session_id 与 seq，Hello 后发 op 6", async () => {
   const h = discordHarness();
   await h.client.start();

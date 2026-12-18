@@ -271,6 +271,56 @@ test("QQClient 出站 TTS 计划：voice_only 只发语音 record；voice+text �
   h.client.stop();
 });
 
+test("QQClient 出站图片计划：base64 转 image 段，首条带引用；多页与文字版顺序正确", async () => {
+  const h = harness();
+  await h.client.start();
+  const socket = h.sockets[0];
+  socket.open();
+  await flush();
+  const seen = answered(socket);
+  const autoRespond = async () => {
+    await flush();
+    for (const item of socket.json()) {
+      if (item.echo === undefined || seen.has(item.echo)) continue;
+      if (item.action.startsWith("send_")) {
+        seen.add(item.echo);
+        socket.server({ status: "ok", retcode: 0, data: { message_id: 9000 + item.echo }, echo: item.echo });
+      }
+    }
+  };
+  const signal = new AbortController().signal;
+  const pending = h.client.send(
+    { channel: "hub-qq", account: "123456", peer: "group:999:200", sessionId: "s", text: "原长文", deliveryId: "d1", replyTo: "77" } as any,
+    { signal },
+    { text: "", images: [{ mime: "image/png", base64: "UklGRg==", filename: "reply-1.png" }, { mime: "image/png", base64: "AAAA", filename: "reply-2.png" }], imageApplied: true },
+  );
+  for (let i = 0; i < 8; i += 1) await autoRespond();
+  await pending;
+  let sends = socket.json().filter((item) => item.action === "send_group_msg");
+  assert.equal(sends.length, 2);
+  assert.deepEqual(sends[0].params.message, [
+    { type: "reply", data: { id: "77" } },
+    { type: "image", data: { file: "base64://UklGRg==" } },
+  ]);
+  assert.deepEqual(sends[1].params.message, [{ type: "image", data: { file: "base64://AAAA" } }]);
+  // keepText：图片先发并占用引用，文字随后不再重复引用
+  const keep = h.client.send(
+    { channel: "hub-qq", account: "123456", peer: "direct:200", sessionId: "s", text: "文字版", deliveryId: "d2", replyTo: "88" } as any,
+    { signal },
+    { text: "文字版", images: [{ mime: "image/png", base64: "BBBB" }] },
+  );
+  for (let i = 0; i < 8; i += 1) await autoRespond();
+  await keep;
+  sends = socket.json().filter((item) => item.action === "send_private_msg");
+  assert.equal(sends.length, 2);
+  assert.deepEqual(sends[0].params.message, [
+    { type: "reply", data: { id: "88" } },
+    { type: "image", data: { file: "base64://BBBB" } },
+  ]);
+  assert.deepEqual(sends[1].params.message, [{ type: "text", data: { text: "文字版" } }]);
+  h.client.stop();
+});
+
 test("QQClient 出站：reply 段只在首段、长文本切分、私聊/群聊动作正确", async () => {
   const h = harness();
   await h.client.start();

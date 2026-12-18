@@ -461,6 +461,40 @@ export class DiscordClient {
     return attachments;
   }
 
+  async #sendImage(channelId: string, image: { mime?: string; base64: string; filename?: string }, replyTo: string | undefined, signal: AbortSignal): Promise<void> {
+    const bytes = Buffer.from(image.base64, "base64");
+    if (!bytes.length) return;
+    const mime = image.mime || "image/png";
+    const ext = /jpeg|jpg/i.test(mime) ? "jpg" : /webp/i.test(mime) ? "webp" : "png";
+    const payload: Record<string, unknown> = { allowed_mentions: { parse: [] } };
+    if (replyTo) payload.message_reference = { message_id: replyTo, fail_if_not_exists: false };
+    const form = new FormData();
+    form.append("payload_json", JSON.stringify(payload));
+    form.append("files[0]", new Blob([new Uint8Array(bytes)], { type: mime }), image.filename || "reply." + ext);
+    const requestSignal = AbortSignal.any([
+      this.#signal, signal, AbortSignal.timeout(Math.max(1000, this.settings.requestTimeoutMs)),
+    ]);
+    let response: Response;
+    try {
+      response = await this.#fetch(this.settings.apiBase + "/channels/" + channelId + "/messages", {
+        method: "POST",
+        headers: {
+          Authorization: "Bot " + this.settings.botToken,
+          "User-Agent": "DiscordBot (https://github.com/iinukami/whalelife, 0.1.0)",
+        },
+        body: form,
+        signal: requestSignal,
+      });
+    } catch (error: any) {
+      throw new Error(safeError(error, this.settings.botToken));
+    }
+    if (!response.ok) {
+      const errorBody: any = await response.json().catch(() => null);
+      const detail = errorBody && typeof errorBody.message === "string" ? errorBody.message : "HTTP " + response.status;
+      throw new Error(safeError("Discord 上传图片失败：" + detail, this.settings.botToken));
+    }
+  }
+
   async #sendVoice(channelId: string, voice: { mime: string; base64: string }, replyTo: string | undefined, signal: AbortSignal): Promise<void> {
     const bytes = Buffer.from(voice.base64, "base64");
     if (!bytes.length) return;
@@ -498,24 +532,35 @@ export class DiscordClient {
     if (this.#stopped) throw new Error("Discord 子插件已停止");
     const text = stripSourceLabels(typeof plan?.text === "string" ? plan.text : String(message?.text ?? ""));
     const voice = plan?.voice && typeof plan.voice.base64 === "string" && plan.voice.base64 ? plan.voice : undefined;
-    if (!text.trim() && !voice) return;
+    const images = Array.isArray(plan?.images)
+      ? plan.images.filter((item) => item && typeof item.base64 === "string" && item.base64)
+      : [];
+    if (!text.trim() && !voice && !images.length) return;
     const target = parsePeer(message.peer);
     if (!target) throw new Error("peer 格式无效：" + message.peer + "（应为 direct:<channel_id> 或 group:<channel_id>[:<member>]）");
     if (!/^\d{1,25}$/.test(target.conversationId)) throw new Error("Discord 频道 ID 无效：" + target.conversationId);
     const replyTo = typeof message.replyTo === "string" && /^\d{1,25}$/.test(message.replyTo) ? message.replyTo : undefined;
+    let replyUsed = false;
     let voiceSent = false;
     if (voice) {
       options.signal.throwIfAborted();
       await this.#sendVoice(target.conversationId, voice, replyTo, options.signal);
       voiceSent = true;
+      replyUsed = Boolean(replyTo);
+    }
+    for (const image of images) {
+      options.signal.throwIfAborted();
+      await this.#sendImage(target.conversationId, image, replyUsed ? undefined : replyTo, options.signal);
+      if (replyTo) replyUsed = true;
     }
     if (!text.trim()) return;
     const chunks = splitText(text, MESSAGE_MAX_CHARS);
     for (let index = 0; index < chunks.length; index += 1) {
       options.signal.throwIfAborted();
       const payload: Record<string, unknown> = { content: chunks[index], allowed_mentions: { parse: [] } };
-      if (!voiceSent && index === 0 && replyTo) {
+      if (!voiceSent && index === 0 && replyTo && !replyUsed) {
         payload.message_reference = { message_id: replyTo, fail_if_not_exists: false };
+        replyUsed = true;
       }
       try {
         await this.#api("POST", "/channels/" + target.conversationId + "/messages", payload, options.signal);

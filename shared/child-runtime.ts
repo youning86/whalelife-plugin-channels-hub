@@ -15,6 +15,7 @@ import {
   type HubApi,
   type HubAttachment,
   type HubMediaLimits,
+  type HubOutboundImage,
   type HubOutboundPlan,
   type HubImage,
   type HubInboundEvent,
@@ -269,11 +270,28 @@ export class ChannelChild {
       const voice = plan.voice && typeof plan.voice.base64 === "string" && plan.voice.base64
         ? { mime: typeof plan.voice.mime === "string" && plan.voice.mime ? plan.voice.mime : "audio/wav", base64: plan.voice.base64 }
         : undefined;
+      const images: HubOutboundImage[] = [];
+      if (Array.isArray(plan.images)) {
+        for (const item of plan.images) {
+          if (!item || typeof item !== "object") continue;
+          const mime = typeof item.mime === "string" && item.mime ? item.mime.slice(0, 80) : "image/png";
+          const base64 = typeof item.base64 === "string" ? item.base64 : "";
+          if (!base64 || base64.length > 8 * 1024 * 1024) continue;
+          images.push({
+            mime,
+            base64,
+            ...(typeof item.filename === "string" && item.filename.trim() ? { filename: item.filename.trim().slice(0, 120) } : {}),
+          });
+        }
+      }
       return {
         text: typeof plan.text === "string" ? plan.text : original,
         ...(voice ? { voice } : {}),
+        ...(images.length ? { images } : {}),
         ...(plan.ttsApplied ? { ttsApplied: true } : {}),
         ...(plan.ttsError ? { ttsError: String(plan.ttsError).slice(0, 200) } : {}),
+        ...(plan.imageApplied ? { imageApplied: true } : {}),
+        ...(plan.imageError ? { imageError: String(plan.imageError).slice(0, 200) } : {}),
       };
     } catch (error: any) {
       this.ctx.logger.warn("父插件出站处理失败，回退纯文本", { channel: this.channel, error: String(error?.message ?? error) });

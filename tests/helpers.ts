@@ -131,6 +131,7 @@ export function fakeHub(overrides: Partial<ChannelPolicy> = {}): FakeHub {
         total: 0, dispatched: 0, dropped: 0, byReason: {},
         media: { submitted: 0, attachments: 0, images: 0, audio: 0, transcribed: 0, asrFailed: 0, asrSkipped: 0, videos: 0, files: 0, textFiles: 0, dropped: 0, recalled: 0 },
         tts: { requested: 0, synthesized: 0, failed: 0, noService: 0 },
+        image: { converted: 0, pages: 0, failed: 0 },
         reconnects: {},
         router: { candidates: 0, triggered: 0, muted: 0, mutedBy: {} },
       },

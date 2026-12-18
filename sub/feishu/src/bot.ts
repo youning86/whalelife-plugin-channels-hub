@@ -722,11 +722,43 @@ export class FeishuClient {
     throw new Error("飞书上传语音文件失败");
   }
 
+  /** 飞书上传消息图片：POST /open-apis/im/v1/images（multipart，image_type=message）→ image_key。 */
+  async #uploadImage(bytes: Uint8Array, mime: string, filename?: string): Promise<string> {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const token = await this.#tenantToken(attempt > 0);
+      const form = new FormData();
+      form.append("image_type", "message");
+      form.append("image", new Blob([new Uint8Array(bytes)], { type: mime || "image/png" }), filename || "reply.png");
+      const signal = AbortSignal.any([this.#signal, AbortSignal.timeout(Math.max(1000, this.settings.requestTimeoutMs))]);
+      const response = await this.#fetch(this.settings.apiBase + "/open-apis/im/v1/images", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + token },
+        body: form,
+        signal,
+      });
+      const payload: any = await response.json().catch(() => null);
+      const code = Number(payload?.code);
+      if (response.status === 401 || TOKEN_INVALID_CODES.has(code)) {
+        this.#token = null;
+        if (attempt === 0) continue;
+      }
+      if (!response.ok || !payload || payload.code !== 0 || typeof payload?.data?.image_key !== "string") {
+        const detail = payload && typeof payload.msg === "string" ? payload.msg : "HTTP " + response.status;
+        throw new Error("飞书上传图片失败：" + detail);
+      }
+      return payload.data.image_key;
+    }
+    throw new Error("飞书上传图片失败");
+  }
+
   async send(message: HostOutgoingMessage, options: { signal: AbortSignal }, plan?: HubOutboundPlan): Promise<void> {
     if (this.#stopped) throw new Error("飞书子插件已停止");
     const text = stripSourceLabels(typeof plan?.text === "string" ? plan.text : String(message?.text ?? ""));
     const voice = plan?.voice && typeof plan.voice.base64 === "string" && plan.voice.base64 ? plan.voice : undefined;
-    if (!text.trim() && !voice) return;
+    const images = Array.isArray(plan?.images)
+      ? plan.images.filter((item) => item && typeof item.base64 === "string" && item.base64)
+      : [];
+    if (!text.trim() && !voice && !images.length) return;
     const target = parsePeer(message.peer);
     if (!target) throw new Error("peer 格式无效：" + message.peer + "（应为 direct:<chat_id> 或 group:<chat_id>[:<member>]）");
     if (voice) {
@@ -743,6 +775,21 @@ export class FeishuClient {
         } catch (error: any) {
           throw new Error(safeError(error, this.settings.appSecret));
         }
+      }
+    }
+    for (const image of images) {
+      options.signal.throwIfAborted();
+      const bytes = Buffer.from(image.base64, "base64");
+      if (!bytes.length) continue;
+      try {
+        const imageKey = await this.#uploadImage(new Uint8Array(bytes), image.mime || "image/png", image.filename);
+        await this.#openApi("POST", "/open-apis/im/v1/messages?receive_id_type=chat_id", {
+          receive_id: target.conversationId,
+          msg_type: "image",
+          content: JSON.stringify({ image_key: imageKey }),
+        }, options.signal);
+      } catch (error: any) {
+        throw new Error(safeError(error, this.settings.appSecret));
       }
     }
     if (!text.trim()) return;

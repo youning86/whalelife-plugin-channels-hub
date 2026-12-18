@@ -251,6 +251,31 @@ test("revoke 转发给父插件清理并记录事件；旧父插件无 revoke �
   assert.equal(await oldChild.revoke("m1"), false);
 });
 
+test("prepareOutbound 透传长回复转图片 images（过滤空/超长项）并保留 imageApplied/imageError 标记", async () => {
+  const { hub, child } = await setup();
+  hub.prepareOutbound = async () => ({
+    text: "",
+    images: [
+      { mime: "image/png", base64: "iVBORw0KGgo=", filename: "reply.png" },
+      { mime: "image/png", base64: "" },
+      { mime: "", base64: "AAAA" },
+    ],
+    imageApplied: true,
+  });
+  const plan = await child.prepareOutbound({ channel: "hub-qq", account: "123456", peer: "direct:1", sessionId: "s", text: "长文本", deliveryId: "d" } as any);
+  assert.equal(plan.text, "");
+  assert.equal(plan.imageApplied, true);
+  assert.deepEqual(plan.images, [
+    { mime: "image/png", base64: "iVBORw0KGgo=", filename: "reply.png" },
+    { mime: "image/png", base64: "AAAA" },
+  ]);
+  hub.prepareOutbound = async () => ({ text: "回退文本", images: [], imageError: "渲染失败" });
+  const fallback = await child.prepareOutbound({ channel: "hub-qq", account: "123456", peer: "direct:1", sessionId: "s", text: "长文本", deliveryId: "d" } as any);
+  assert.equal(fallback.text, "回退文本");
+  assert.equal(fallback.images, undefined);
+  assert.equal(fallback.imageError, "渲染失败");
+});
+
 test("prepareOutbound 调用父插件 TTS 策略，保留 voice 字段；父插件异常回退原文", async () => {
   const { hub, child } = await setup();
   hub.prepareOutbound = async (input: any) => {

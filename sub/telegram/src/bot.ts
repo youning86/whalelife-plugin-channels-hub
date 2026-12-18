@@ -369,6 +369,37 @@ export class TelegramClient {
     return attachments;
   }
 
+  async #sendPhoto(chatId: string, image: { mime?: string; base64: string; filename?: string }, replyTo: string | undefined, signal: AbortSignal): Promise<void> {
+    const bytes = Buffer.from(image.base64, "base64");
+    if (!bytes.length) return;
+    const mime = image.mime || "image/png";
+    const ext = /jpeg|jpg/i.test(mime) ? "jpg" : /webp/i.test(mime) ? "webp" : "png";
+    const form = new FormData();
+    form.append("chat_id", chatId);
+    form.append("photo", new Blob([new Uint8Array(bytes)], { type: mime }), image.filename || "reply." + ext);
+    if (typeof replyTo === "string" && /^\d{1,20}$/.test(replyTo)) {
+      form.append("reply_to_message_id", replyTo);
+      form.append("allow_sending_without_reply", "true");
+    }
+    const requestSignal = AbortSignal.any([
+      this.#signal, signal, AbortSignal.timeout(Math.max(1000, this.settings.requestTimeoutMs)),
+    ]);
+    try {
+      const response = await this.#fetch(this.settings.apiBase + "/bot" + this.settings.botToken + "/sendPhoto", {
+        method: "POST",
+        body: form,
+        signal: requestSignal,
+      });
+      const payload: any = await response.json().catch(() => null);
+      if (!response.ok || !payload || payload.ok !== true) {
+        const description = payload && typeof payload.description === "string" ? payload.description : "HTTP " + response.status;
+        throw new Error("Telegram sendPhoto 失败：" + description);
+      }
+    } catch (error: any) {
+      throw new Error(safeError(error, this.settings.botToken));
+    }
+  }
+
   async #sendAudio(chatId: string, voice: { mime: string; base64: string }, replyTo: string | undefined, signal: AbortSignal): Promise<void> {
     const bytes = Buffer.from(voice.base64, "base64");
     if (!bytes.length) return;
@@ -403,25 +434,36 @@ export class TelegramClient {
     if (this.#stopped) throw new Error("Telegram 子插件已停止");
     const text = stripSourceLabels(typeof plan?.text === "string" ? plan.text : String(message?.text ?? ""));
     const voice = plan?.voice && typeof plan.voice.base64 === "string" && plan.voice.base64 ? plan.voice : undefined;
-    if (!text.trim() && !voice) return;
+    const images = Array.isArray(plan?.images)
+      ? plan.images.filter((item) => item && typeof item.base64 === "string" && item.base64)
+      : [];
+    if (!text.trim() && !voice && !images.length) return;
     const target = parsePeer(message.peer);
     if (!target) throw new Error("peer 格式无效：" + message.peer + "（应为 direct:<chat_id> 或 group:<chat_id>[:<member>]）");
     if (!/^-?\d{1,20}$/.test(target.conversationId)) throw new Error("Telegram 会话 ID 无效：" + target.conversationId);
     const replyTo = typeof message.replyTo === "string" && /^\d{1,20}$/.test(message.replyTo) ? message.replyTo : undefined;
+    let replyUsed = false;
     let voiceSent = false;
     if (voice) {
       options.signal.throwIfAborted();
       await this.#sendAudio(target.conversationId, voice, replyTo, options.signal);
       voiceSent = true;
+      replyUsed = Boolean(replyTo);
+    }
+    for (const image of images) {
+      options.signal.throwIfAborted();
+      await this.#sendPhoto(target.conversationId, image, replyUsed ? undefined : replyTo, options.signal);
+      if (replyTo) replyUsed = true;
     }
     if (!text.trim()) return;
     const chunks = splitText(text, MESSAGE_MAX_CHARS);
     for (let index = 0; index < chunks.length; index += 1) {
       options.signal.throwIfAborted();
       const payload: Record<string, unknown> = { chat_id: target.conversationId, text: chunks[index] };
-      if (!voiceSent && index === 0 && replyTo) {
+      if (!voiceSent && index === 0 && replyTo && !replyUsed) {
         payload.reply_to_message_id = Number(replyTo);
         payload.allow_sending_without_reply = true;
+        replyUsed = true;
       }
       try {
         await this.#api("sendMessage", payload, options.signal);

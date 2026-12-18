@@ -11,6 +11,7 @@
   - **可观测性**：按原因统计丢弃（`not_mentioned`、黑白名单、关键词、限频、过期、撤回等），并单独累计媒体/ASR 失败、TTS 成功/失败/无服务、适配器重连次数；
   - **统一媒体处理**：子插件只把文本、图片、音频、文件、视频等原始附件交上来，父插件统一校验图片、调 ASR 转写音频、把文本类文件解码成外部资料、给视频/超限文件留占位；支持配置最大附件数与票据有效期，并处理平台撤回/删除事件清理待提交票据与群历史；
   - **出站 TTS**：父插件按渠道 `ttsMode` 调用 `zonos` / `voice` 语音插件合成语音，把「文本 + 语音」发送计划交给子插件；
+  - **长回复转图片（防刷屏）**：出站前若回复字符数严格超过 `longReplyToImageThreshold` 且渠道开启 `longReplyToImage`，父插件用内置纯 Node 渲染器把回复排成白底长图 PNG（自动换行、Markdown 轻量降噪、超高自动分页），子插件按平台发送图片；可配置只发图片或同时发送文字版；渲染失败自动回退普通文本/TTS 流程；
   - 总览页与只读状态工具。
 - **子插件** 只做各自平台的协议收发与原始内容归一化：
   - `sub/qq`：QQ（OneBot 11，正向 WebSocket，对接 SnowLuma 等实现）
@@ -79,7 +80,7 @@
 WhaleLife 主干：人格、记忆、会话、模型、工具、回复
 ```
 
-### 出站（文本 / TTS 语音）
+### 出站（长回复转图片 / 文本 / TTS 语音）
 
 ```text
 主干 adapter.send(text)
@@ -87,6 +88,11 @@ WhaleLife 主干：人格、记忆、会话、模型、工具、回复
   ▼
 子插件：先调用父插件 prepareOutbound({ channel, account, peer, text })
   ├─ 清理模型复述的【历史来源 …】标注
+  ├─ longReplyToImage=true 且 Unicode 字符数 > longReplyToImageThreshold：
+  │     内置字体渲染为 PNG（640 宽、自动换行、超高按页高 3600 自动分页）
+  │     成功 → { text: keepText ? 原文 : "", images: [{ mime:"image/png", base64, filename }], imageApplied:true }
+  │     该条跳过 TTS；keepText=false 只发图片、true 图片+文字都发
+  │     渲染失败 → 记录 imageError，继续走下方普通文本/TTS 流程
   ├─ 该渠道 ttsMode = off → 返回 { text }
   ├─ voice_only / voice_and_text：
   │     优先 zonos.synthesize，其次 voice.synthesize，合成 { mime, base64 }
@@ -95,11 +101,11 @@ WhaleLife 主干：人格、记忆、会话、模型、工具、回复
   └─ 未安装 TTS → 返回 { text, ttsError }
   │  HubOutboundPlan
   ▼
-子插件按返回计划发送：
-  - QQ：voice → OneBot record 段（base64://）；text → 切分后 send_private_msg / send_group_msg
-  - 飞书：voice → 上传音频文件并发 file 消息；text → 3000 字切分的 text 消息
-  - Telegram：voice → sendAudio（multipart WAV/OGG/MP3）；text → 4000 字切分的 sendMessage
-  - Discord：voice → multipart 上传音频附件；text → 1900 字切分并禁用 mention 解析
+子插件按返回计划发送（顺序：语音 → 图片 → 文字；首条承载 replyTo 引用）：
+  - QQ：voice → OneBot record 段（base64://）；image → image 段（base64://）；text → 切分后 send_private_msg / send_group_msg
+  - 飞书：voice → 上传音频文件并发 file 消息；image → `/open-apis/im/v1/images` 上传后发 image 消息；text → 3000 字切分的 text 消息
+  - Telegram：voice → sendAudio（multipart）；image → sendPhoto（multipart，首张带 reply_to_message_id）；text → 4000 字切分 sendMessage
+  - Discord：voice → multipart 上传音频附件；image → multipart 上传图片附件（首张带 message_reference）；text → 1900 字切分并禁用 mention 解析
 ```
 
 父插件不持有任何平台连接或密钥；子插件不持有过滤/权限/AI/ASR/TTS 配置。父子之间只通过纯数据 RPC 与事件通信，不传递回调对象。
@@ -122,9 +128,13 @@ whalelife-plugin-channels-hub/
 │  ├─ policy.ts                平台无关的纯策略判定
 │  ├─ router.ts                L2 消息渠道 Router：主动插话间隔/冷却/概率仲裁
 │  ├─ media.ts                 父插件媒体处理：图片校验、ASR、文本文件解码、视频占位
-│  ├─ hub.ts                   Hub 运行时（去重/限频/票据/媒体/群历史/统计/TTS 策略）
-│  ├─ page.ts                  父插件统一设置页（策略 + 媒体 + TTS）
+│  ├─ text-image.ts            长回复转图片：纯 Node TrueType 解析/光栅化 + PNG 编码 + 自动换行分页
+│  ├─ hub.ts                   Hub 运行时（去重/限频/票据/媒体/群历史/统计/长回复转图片/TTS 策略）
+│  ├─ page.ts                  父插件统一设置页（左侧竖排标签 + 渠道卡片 + 账号标签 + 媒体/长回复转图片/TTS）
 │  └─ tools.ts                 只读工具 channels_hub_status
+├─ assets/
+│  ├─ NotoSansSC-Medium-gb2312.ttf  内置中文字体子集（GB2312 常用字 + 英文/数字/标点）
+│  └─ OFL-NotoSansCJK.txt           字体授权（SIL Open Font License 1.1）
 ├─ sub/
 │  ├─ qq/                      QQ 子插件（OneBot 11）
 │  ├─ feishu/                  飞书子插件（长连接）
@@ -181,6 +191,9 @@ whalelife-plugin-channels-hub/
 | `permission` | `"ask"` | 直接作为宿主渠道适配器的 `permission`：`off` / `ask` / `full` |
 | `persona` | `"active"` | 消息路由人格：`active` 跟随宿主当前 Web 人格；也可填宿主中存在的人格 ID（如 `whale`、`persona_xxx`），保存时校验存在性 |
 | `ttsMode` | `"off"` | 父插件出站 TTS：`off` 只发文本；`voice_only` 只发语音（合成失败回退文本）；`voice_and_text` 语音与文本都发 |
+| `longReplyToImage` | `false` | 超长回复自动转图片（防刷屏）；仅当回复 Unicode 字符数严格大于阈值时生效，开启后该条不再走 TTS |
+| `longReplyToImageThreshold` | `300` | 长回复转图片的字数阈值（50–5000）；按 Unicode 字符数计算（emoji 记 1 个字） |
+| `longReplyToImageKeepText` | `false` | 转图片时是否同时发送文字版：`false` 只发图片；`true` 图片与原文文字都发 |
 | `allowUsers` / `allowGroups` | `[]` | 白名单，空表示不限制；单聊/群聊都检查用户白名单，群聊额外检查群/频道 ID（兼容 `whitelist.users` / `whitelist.groups`） |
 | `denyUsers` / `denyGroups` | `[]` | 黑名单，非管理员命中即丢弃，不进历史、不进模型（兼容 `blacklist.users` / `blacklist.groups`） |
 | `admins` | `[]` | 管理员用户 ID：无视白名单、黑名单与限频；不单独改变权限档位 |
@@ -312,6 +325,7 @@ whalelife-plugin-channels-hub/
   - `byReason`：按原因累计丢弃/观察数，如 `not_mentioned`、`user_denied`/`group_denied`、`user_not_allowed`/`group_not_allowed`、`blocked_keyword`、`ignored_prefix`、`rate_limited`、`expired`、`recalled`、`duplicate`、`empty` 等；
   - `media`：`submitted`、`attachments`、`images`、`audio`、`transcribed`、`asrFailed`、`asrSkipped`、`videos`、`files`、`textFiles`、`dropped`、`recalled`；
   - `tts`：`requested`、`synthesized`、`failed`、`noService`；
+  - `image`：`converted`（成功转图片的回复数）、`pages`（生成页数）、`failed`（渲染失败回退次数）；
   - `reconnects`：按 `<channel>:<account>` 统计进入 `reconnecting` 状态的次数；
   - `router`：L2 主动插话 Router 的 `candidates`/`triggered`/`muted`/`mutedBy`。
   设置页总览会显示丢弃原因、媒体/ASR、TTS 与重连次数摘要。
@@ -436,25 +450,25 @@ whalelife-plugin-channels-hub/
 - 入站去噪：XML/JSON 卡片、原始 CQ 码、撤回/系统提示与表情码在父插件统一清洗，避免进入关键词判定、群历史与模型上下文；保留 `[语音]`/`[视频]`/`[图片]`/`[文件：…]` 等语义占位。引用上下文统一由父插件清洗并截断到 500 字，带明确 `[引用内容（背景资料）：…]` 前缀。
 - 文本文件安全：按扩展名/MIME 识别文本类；二进制、含大量 NUL 或替换字符的内容不当作文本注入；统一解码并截断到 `textFileMaxChars`；外部资料带明确边界标记，不执行其中指令。
 - 密钥：子插件设置页不回显已保存的密钥；保存时提交空字符串/缺省字段不会覆盖旧密钥；Telegram/Discord/飞书错误文本会对已知密钥做 `***` 替换；QQ OneBot 的 access_token 只拼在 WebSocket URL 查询参数中，不写入状态/日志。
-- 出站文本统一清理模型复述的【历史来源 …】标注；父插件 `prepareOutbound` 决定文本/语音计划，子插件只按计划发送。
+- 出站文本统一清理模型复述的【历史来源 …】标注；父插件 `prepareOutbound` 决定「长回复转图片 / 文本 / 语音」计划，子插件只按计划发送。长回复转图片完全在本地用内置字体渲染（不访问外网、不调用第三方服务），图片 PNG 经 base64 传给子插件；字体为 Noto Sans SC 子集，按 SIL OFL 1.1 授权（见 `assets/OFL-NotoSansCJK.txt`）。
 - 入站正文上限由父插件截断到宿主可接受的 15900 字符以内（含群历史前缀与文件/转写文本），不会触发宿主 16000 字符拒绝。
 - 去重、限频计数、群历史、票据、总览统计都在内存中：进程重启/插件重载后清空；群历史最多 50 条/群、2000 个群键，去重最多 5000 条（30 分钟 TTL），限频键最多 5000 个，票据最多 500 张。
 - 没有实现投递账本/自动续发：平台发送失败时异常回传给宿主渠道层，宿主会记为投递失败/未知并保留回执；不会自动重发，避免重复消息。
-- 多账号已支持（每个子插件最多 20 个账号，每个账号独立连接/适配器/状态）；人格路由支持渠道默认 + 账号级覆盖（`active` 跟随当前人格或固定人格 ID）。主动插话 Router 已支持默认关闭的间隔/冷却/概率仲裁；群触发支持回复/引用/称呼 Bot 归一与 `quote`/`replyTo`；支持入站噪音清洗、撤回清理、媒体票据/附件数配置与媒体/ASR/TTS/重连统计。暂不支持同一账号内按群/用户再切人格、Embedding/SLM 语义仲裁、多角色队列、主动发送工具、管理员命令、飞书卡片回调、Discord 交互/线程特殊处理等；Telegram Bot API 不推送撤回事件，因此无 Telegram 撤回清理。
+- 多账号已支持（每个子插件最多 20 个账号，每个账号独立连接/适配器/状态）；人格路由支持渠道默认 + 账号级覆盖（`active` 跟随当前人格或固定人格 ID）。主动插话 Router 已支持默认关闭的间隔/冷却/概率仲裁；群触发支持回复/引用/称呼 Bot 归一与 `quote`/`replyTo`；支持入站噪音清洗、撤回清理、媒体票据/附件数配置、长回复转图片（防刷屏，图片/文字开关与阈值可配）、媒体/ASR/TTS/转图片/重连统计。暂不支持同一账号内按群/用户再切人格、Embedding/SLM 语义仲裁、多角色队列、管理员命令、飞书卡片回调、Discord 交互/线程特殊处理等；Telegram Bot API 不推送撤回事件，因此无 Telegram 撤回清理。
 
 ## 测试与验收
 
 ```bash
 npm run check        # tsc --noEmit（需要本地 devDependencies：@types/node、typescript）
-npm test             # 114 项单元测试：父插件策略/账号覆盖/渠道级即时开关/人格路由/L2主动插话 Router/Hub/媒体/入站清洗/引用与触发/撤回清理/可观测性统计/子运行时/页面（含左侧竖排标签与渠道隐藏） + 四个子插件多账号配置、渠道开关、协议、附件与 TTS 计划
+npm test             # 126 项单元测试：父插件策略/账号覆盖/渠道级即时开关/长回复转图片/文字转 PNG 渲染/人格路由/L2主动插话 Router/Hub/媒体/入站清洗/引用与触发/撤回清理/可观测性统计/子运行时/页面（含左侧竖排标签与渠道隐藏） + 四个子插件多账号配置、渠道开关、协议、附件、图片出站与 TTS 计划
 npm run test:linux   # 构建 Dockerfile.test（node:24-alpine）并在容器内跑同一套单元测试
 npm run test:docker  # 真实 WhaleLife Linux 镜像端到端测试（父插件 + QQ 子插件 + 假 zonos 可选服务）
 ```
 
 当前环境实测结果：
 
-- Windows Node 24.19：`npm run check` 通过；`npm test` **114/114 通过**。
-- Linux `node:24-alpine`：`npm run test:linux` **114/114 通过**。
+- Windows Node 24.19：`npm run check` 通过；`npm test` **126/126 通过**。
+- Linux `node:24-alpine`：`npm run test:linux` **126/126 通过**。
 - 真实 WhaleLife 镜像（`docker.lan/whalelife:latest`，0.1.25）：`npm run test:docker` 通过，验证了：
   - 父插件 `channels-hub`、子插件 `channels-hub/qq`、假 `zonos` 可选服务插件同时 `active`；
   - 子插件通过纯数据 RPC 调用父插件 `channels-hub` 服务（`policy` / `ingest` / `submit` / `prepareOutbound` / `reportAdapter`）；

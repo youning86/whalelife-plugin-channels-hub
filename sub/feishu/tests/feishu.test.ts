@@ -153,6 +153,7 @@ function feishuHarness(overrides: Record<string, any> = {}, options: { failToken
     }
     if (path === "/open-apis/bot/v3/info") return jsonResponse({ code: 0, bot: { open_id: "bot1", app_name: "小助手" } });
     if (path === "/open-apis/im/v1/files") return jsonResponse({ code: 0, data: { file_key: "uploaded_file_1" } });
+    if (path === "/open-apis/im/v1/images") return jsonResponse({ code: 0, data: { image_key: "uploaded_image_1" } });
     if (path === "/open-apis/im/v1/messages/om_quoted") {
       return jsonResponse({ code: 0, data: { items: [{ message_id: "om_quoted", msg_type: "text", sender: { id: "bot1", sender_type: "app" }, body: { content: JSON.stringify({ text: "机器人上一条" }) } }] } });
     }
@@ -465,6 +466,42 @@ test("FeishuClient 出站 TTS：上传音频文件并以文件消息发送，文
   assert.equal(sends[1].body.msg_type, "file");
   assert.equal(sends[2].body.msg_type, "text");
   assert.deepEqual(JSON.parse(sends[2].body.content), { text: "文字版" });
+});
+
+test("FeishuClient 出站图片计划：先上传图片再发 image 消息，多页与文字版顺序正确", async () => {
+  const h = feishuHarness();
+  const signal = new AbortController().signal;
+  await h.client.send(
+    { channel: "hub-feishu", account: "cli_1", peer: "direct:oc_1", sessionId: "s", text: "原长文", deliveryId: "d" } as any,
+    { signal },
+    { text: "", images: [{ mime: "image/png", base64: "iVBORw0KGgo=", filename: "reply-1.png" }, { mime: "image/png", base64: "AAAA" }], imageApplied: true },
+  );
+  let uploads = h.calls.filter((call) => call.path === "/open-apis/im/v1/images");
+  assert.equal(uploads.length, 2);
+  assert.equal(uploads[0].form!.get("image_type"), "message");
+  const firstImage = uploads[0].form!.get("image") as File;
+  assert.ok(firstImage instanceof Blob);
+  assert.equal(firstImage.type, "image/png");
+  assert.equal(firstImage.name, "reply-1.png");
+  assert.match(uploads[0].auth, /^Bearer t-/);
+  let sends = h.calls.filter((call) => call.path === "/open-apis/im/v1/messages?receive_id_type=chat_id");
+  assert.equal(sends.length, 2);
+  assert.equal(sends[0].body.msg_type, "image");
+  assert.deepEqual(JSON.parse(sends[0].body.content), { image_key: "uploaded_image_1" });
+  assert.equal(sends[0].body.receive_id, "oc_1");
+  // 图片 + 文字版：先图片，后文字
+  await h.client.send(
+    { channel: "hub-feishu", account: "cli_1", peer: "group:oc_1:ou_1", sessionId: "s", text: "长文", deliveryId: "d2" } as any,
+    { signal },
+    { text: "文字版", images: [{ mime: "image/png", base64: "BBBB" }] },
+  );
+  uploads = h.calls.filter((call) => call.path === "/open-apis/im/v1/images");
+  sends = h.calls.filter((call) => call.path === "/open-apis/im/v1/messages?receive_id_type=chat_id");
+  assert.equal(uploads.length, 3);
+  assert.equal(sends.length, 4);
+  assert.equal(sends[2].body.msg_type, "image");
+  assert.equal(sends[3].body.msg_type, "text");
+  assert.deepEqual(JSON.parse(sends[3].body.content), { text: "文字版" });
 });
 
 test("飞书设置页：多账号卡片、密钥不回显、保存与测试 API", async () => {

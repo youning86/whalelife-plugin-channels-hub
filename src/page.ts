@@ -176,6 +176,11 @@ function policyControls(
     "<div><label for=\"", id("ttsMode"), "\">语音回复（父插件 TTS）</label>",
     select("ttsMode", policy.ttsMode, [["off", "关闭（只发文本）"], ["voice_only", "只发语音（合成失败回退文本）"], ["voice_and_text", "语音 + 文本都发"]]),
     "<p class=\"hint\">出站时父插件调用 zonos / voice 合成语音，子插件按平台能力发送；未安装 TTS 插件或合成失败时自动回退为文本。</p></div>",
+    "<div><label for=\"", id("longReplyToImageThreshold"), "\">长回复转图片字数阈值（50–5000）</label><input id=\"", id("longReplyToImageThreshold"), "\" name=\"", namePrefix, "longReplyToImageThreshold\" type=\"number\" min=\"50\" max=\"5000\" step=\"1\" value=\"", String(policy.longReplyToImageThreshold), "\"><p class=\"hint\">Agent 回复字符数严格超过该值时渲染成图片发送，用于防止长文刷屏；渲染失败自动回退普通文本。</p></div>",
+    "<div>", checkbox("longReplyToImage", policy.longReplyToImage, "启用超长回复转图片"),
+    "<p class=\"hint\">开启后超过阈值的回复转为 PNG 图片（超长自动分页），且该条不再走 TTS 语音合成。</p></div>",
+    "<div>", checkbox("longReplyToImageKeepText", policy.longReplyToImageKeepText, "转图片时同时发送文字版"),
+    "<p class=\"hint\">关闭：只发图片；开启：图片与原文文字都发。</p></div>",
     "</div>",
     "<div class=\"row\">", checkbox("direct", policy.direct, "接收单聊"), checkbox("group", policy.group, "接收群聊 / 频道"),
     checkbox("groupRequireMention", policy.groupRequireMention, "群聊只理会 @ 机器人的消息"), "</div>",
@@ -294,6 +299,8 @@ export function statsDetailText(stats: HubStatus["stats"]): string {
   }
   const tts = stats?.tts;
   if (tts) parts.push("TTS 请求 " + tts.requested + " / 成功 " + tts.synthesized + " / 失败 " + tts.failed + " / 无服务 " + tts.noService);
+  const image = stats?.image;
+  if (image) parts.push("转图片 " + image.converted + " 次 / " + image.pages + " 页 / 失败 " + image.failed);
   const reconnects = Object.values(stats?.reconnects ?? {}).reduce((sum, count) => sum + Number(count || 0), 0);
   const detail = parts.join(" · ");
   return detail ? detail + " · 重连 " + reconnects + " 次" : "重连 " + reconnects + " 次";
@@ -326,6 +333,7 @@ function scriptFor(status: HubStatus): string {
     "  const num = (name) => Number(value(name));",
     "  const item = {",
     "    enabled: checked('enabled'), permission: value('permission'), persona: value('persona'), ttsMode: value('ttsMode'),",
+    "    longReplyToImage: checked('longReplyToImage'), longReplyToImageThreshold: num('longReplyToImageThreshold'), longReplyToImageKeepText: checked('longReplyToImageKeepText'),",
     "    direct: checked('direct'), group: checked('group'), groupRequireMention: checked('groupRequireMention'), groupSession: value('groupSession'),",
     "    historyCount: num('historyCount'), maxTextChars: num('maxTextChars'),",
     "    rateLimitWindowSec: num('rateLimitWindowSec'), rateLimitMax: num('rateLimitMax'),",
@@ -369,6 +377,8 @@ function scriptFor(status: HubStatus): string {
     "  if (media) parts.push('媒体 附件 ' + (media.attachments || 0) + ' / 图片 ' + (media.images || 0) + ' / 转写 ' + (media.transcribed || 0) + ' / ASR失败 ' + (media.asrFailed || 0) + ' / 过期 ' + ((stats.byReason && stats.byReason.expired) || 0) + ' / 撤回清理 ' + (media.recalled || 0));",
     "  const tts = stats.tts;",
     "  if (tts) parts.push('TTS 请求 ' + (tts.requested || 0) + ' / 成功 ' + (tts.synthesized || 0) + ' / 失败 ' + (tts.failed || 0) + ' / 无服务 ' + (tts.noService || 0));",
+    "  const image = stats.image;",
+    "  if (image) parts.push('转图片 ' + (image.converted || 0) + ' 次 / ' + (image.pages || 0) + ' 页 / 失败 ' + (image.failed || 0));",
     "  const reconnects = Object.values(stats.reconnects || {}).reduce((sum, count) => sum + Number(count || 0), 0);",
     "  return (parts.length ? parts.join(' · ') + ' · ' : '') + '重连 ' + reconnects + ' 次';",
     "}",
