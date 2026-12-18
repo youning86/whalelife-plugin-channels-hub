@@ -1,0 +1,21 @@
+{
+  "name": "whalelife-plugin-channels-hub",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "WhaleLife 多渠道消息插件：父插件统一过滤与权限，QQ / 飞书 / Telegram / Discord 以子插件接入",
+  "license": "AGPL-3.0-only",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=1 tests/*.test.ts sub/*/tests/*.test.ts",
+    "check": "tsc --noEmit",
+    "test:docker": "node scripts/test-whalelife-docker.mjs",
+    "test:linux": "node scripts/test-docker.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.7.0"
+  }
+}

@@ -1,0 +1,469 @@
+# WhaleLife 插件：消息渠道中心（channels-hub）
+
+参考 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 的渠道运行模式，把「平台接入」和「消息/媒体处理」拆开：
+
+- **多账号**：每个子插件配置使用 `accounts` 列表（`id` + 独立凭据），每个账号各自一条平台连接/客户端，并以相同的 `hub-<渠道>` 渠道 ID + 不同宿主 `account` 注册；父插件按 `(channel, account)` 统一路由策略、人格、限频与统计。旧的单账号扁平配置会自动迁移为一个账号，无需手工重配。
+- **多人格路由**：每个渠道有默认人格路由，可被单个账号覆盖。`persona: "active"` 跟随宿主当前 Web 人格（`personaMode: "active"`）；也可以固定为宿主中存在的人格 ID（注册为 `adapter.persona`）。父插件设置页从 `ctx.personas.list()` 读取候选并校验；策略变更时子插件重注册适配器即时切换。
+- **父插件 `channels-hub`** 负责平台无关的全部公共处理：
+  - 去重、单聊/群聊开关、白名单/黑名单、管理员例外、群聊 @/回复/称呼触发、群聊历史回溯、关键词/前缀过滤、限频、正文截断、peer 生成、权限档位、账号级策略覆盖、人格路由；L2 Router 默认关闭的**主动插话**（用户启用后配置概率、消息间隔、同群/同发送者冷却）；
+  - **统一入站文本清洗**（`shared/text.ts`）：剔除 XML/JSON 卡片载荷、原始 CQ 码、撤回/系统提示与表情码，保留 `[语音]`/`[视频]`/`[文件：…]` 等语义占位；
+  - **统一引用上下文**：子插件识别回复/引用 Bot 或开头称呼 Bot 名称并归一为 `mentioned: true`，把可选的 `quote`/`replyTo` 交给父插件；父插件清洗引用正文并以 `[引用内容（背景资料）：…]` 前缀注入上下文；
+  - **可观测性**：按原因统计丢弃（`not_mentioned`、黑白名单、关键词、限频、过期、撤回等），并单独累计媒体/ASR 失败、TTS 成功/失败/无服务、适配器重连次数；
+  - **统一媒体处理**：子插件只把文本、图片、音频、文件、视频等原始附件交上来，父插件统一校验图片、调 ASR 转写音频、把文本类文件解码成外部资料、给视频/超限文件留占位；支持配置最大附件数与票据有效期，并处理平台撤回/删除事件清理待提交票据与群历史；
+  - **出站 TTS**：父插件按渠道 `ttsMode` 调用 `zonos` / `voice` 语音插件合成语音，把「文本 + 语音」发送计划交给子插件；
+  - 总览页与只读状态工具。
+- **子插件** 只做各自平台的协议收发与原始内容归一化：
+  - `sub/qq`：QQ（OneBot 11，正向 WebSocket，对接 SnowLuma 等实现）
+  - `sub/feishu`：飞书（开放平台事件长连接，原生 WebSocket + protobuf pbbp2 帧）
+  - `sub/telegram`：Telegram（Bot API `getUpdates` 长轮询）
+  - `sub/discord`：Discord（Gateway WebSocket + REST API）
+
+纯 Node 24 内置能力（全局 `WebSocket`、`fetch`、`node:crypto`），**零运行时依赖、无构建步骤**，TypeScript 由 Node 直接剥离类型执行。
+
+- 父插件 ID：`channels-hub`（显示名「消息渠道中心」）
+- 子插件完整 ID：`channels-hub/qq`、`channels-hub/feishu`、`channels-hub/telegram`、`channels-hub/discord`
+- 宿主 API：`1.x`（使用父/子插件、`ctx.on`/`ctx.emit`、`ctx.optional`、`ctx.personas.list()`、`personaMode: "active"` / `adapter.persona`）
+- 可选依赖服务：`zonos`（ASR + TTS）、`voice`（TTS 兜底）；未安装或停用时自动退化为 `[语音]` 占位 / 纯文本回复
+- 许可：AGPL-3.0-only（附加条款见 `LICENSE-ADDITIONAL`）
+
+## 与 AstrBot 的对应关系
+
+| AstrBot 渠道模式 | 本插件 |
+| --- | --- |
+| 多平台适配器（aiocqhttp / Telegram / Discord / Lark 等） | `sub/` 下各子插件，只负责平台协议收发与原始内容归一化 |
+| 平台事件归一为统一消息模型 | 子插件产出纯数据 `HubInboundEvent` + 原始 `HubAttachment`（图片/音频/视频/文件/文本），不在子插件里解释媒体 |
+| 唤醒检查 / 白名单 / 限频 / 预处理 / 处理 / 回复流水线 | 父插件 `Hub.ingest()` 判定过滤、限频、去重；媒体消息走 `collect(ticket)` → 子插件物化附件 → `submit(ticket, attachments)`，由父插件统一做 ASR / 图片校验 / 文件解码 / 视频占位后生成最终正文与图片 |
+| 平台元数据、配置、插件管理台 | `plugin.yaml` 声明父子关系与 `console.groupChildren: true`，父插件页面统一管理策略与媒体/TTS 开关，子插件页面只管理连接凭据 |
+| 权限/命令等横切能力 | 父插件策略的 `admins`、`permission`、`ttsMode` 与事件广播 `plugin:channels-hub:policy-changed` |
+| 语音/媒体工具接入 | 父插件通过 `ctx.optional("zonos")` / `ctx.optional("voice")` 绑定 ASR/TTS 提供者；也可以把文件/视频处理继续扩展在 `src/media.ts` |
+
+## 消息与媒体流
+
+### 入站（文本 / 图片 / 音频 / 文件 / 视频）
+
+```text
+平台事件
+  │
+  ▼
+子插件：协议解析 + 归一化（只产出正文与原始附件引用；不下载、不解释媒体）
+  │  HubInboundEvent（纯数据 RPC）
+  ▼
+父插件 channels-hub 服务 ingest()
+  ├─ 校验事件字段（含可选 quote/replyTo 引用摘要）
+  ├─ 去重（渠道+账号+messageId，30 分钟 / 最多 5000 条）
+  ├─ decide()：启停、单聊/群聊、黑白名单、管理员例外、前缀、关键词、群 @/回复/称呼判定；
+  │            并统一清洗入站噪音（XML/卡片/CQ 码/撤回提示/系统提示/表情码）
+  ├─ 群聊未 @：只写入群历史环，返回 drop(not_mentioned, observed:true)
+  ├─ 限频（按渠道+发送者滑动窗口，管理员豁免）
+  ├─ 纯文本消息：可选引用前缀 → 生成 peer、senderProfile、群历史前缀并返回 dispatch
+  └─ 带媒体消息：签发一次性票据（TTL 可配），返回 collect(ticket, limits)
+  │
+  ▼
+子插件：收到 collect 后才按平台协议物化附件（下载/取资源），按 limits 截断
+  │  attachments: [{ kind, mime?, filename?, size?, data? }, ...]
+  ▼
+父插件 channels-hub 服务 submit(ticket, attachments)
+  ├─ 图片：校验 PNG/JPEG/WebP（魔数）≤ 4 MiB、最多 16 张 → 交给宿主多模态
+  ├─ 音频：调 zonos.transcribe(base64, mime, filename) → 正文追加 "[语音] 转写文字"；
+  │        未装 ASR / 关闭转写 / 失败 / 超限 → 追加 "[语音]" 占位
+  ├─ 文本类文件：按 maxFileBytes 读取，解码 UTF-8/UTF-16 后作为
+  │        "【外部文件：文件名】…【外部文件结束】" 外部资料；非文本/超限只留 "[文件：文件名]"
+  ├─ 视频：当前由父插件统一追加 "[视频]" 占位（不下载字节）
+  ├─ 合并正文；仍为空且无图片 → drop(empty)
+  └─ 附群历史、截断到宿主 15900 字符上限，返回最终 dispatch（正文 + 图片）
+  │
+  ▼
+子插件：把父插件生成的 message + images 交给宿主 ctx.channels 的 handle.receive
+  │
+  ▼
+WhaleLife 主干：人格、记忆、会话、模型、工具、回复
+```
+
+### 出站（文本 / TTS 语音）
+
+```text
+主干 adapter.send(text)
+  │
+  ▼
+子插件：先调用父插件 prepareOutbound({ channel, account, peer, text })
+  ├─ 清理模型复述的【历史来源 …】标注
+  ├─ 该渠道 ttsMode = off → 返回 { text }
+  ├─ voice_only / voice_and_text：
+  │     优先 zonos.synthesize，其次 voice.synthesize，合成 { mime, base64 }
+  │     voice_only → { text: "", voice }；合成失败 → 回退 { text }
+  │     voice_and_text → { text, voice }
+  └─ 未安装 TTS → 返回 { text, ttsError }
+  │  HubOutboundPlan
+  ▼
+子插件按返回计划发送：
+  - QQ：voice → OneBot record 段（base64://）；text → 切分后 send_private_msg / send_group_msg
+  - 飞书：voice → 上传音频文件并发 file 消息；text → 3000 字切分的 text 消息
+  - Telegram：voice → sendAudio（multipart WAV/OGG/MP3）；text → 4000 字切分的 sendMessage
+  - Discord：voice → multipart 上传音频附件；text → 1900 字切分并禁用 mention 解析
+```
+
+父插件不持有任何平台连接或密钥；子插件不持有过滤/权限/AI/ASR/TTS 配置。父子之间只通过纯数据 RPC 与事件通信，不传递回调对象。
+
+## 目录结构
+
+```text
+whalelife-plugin-channels-hub/
+├─ plugin.yaml                 父插件清单（sub: [...]，optionalDepends: [zonos, voice]）
+├─ index.ts                    父插件入口：配置、可选 ASR/TTS 绑定、Hub、页面、工具、服务
+├─ shared/                     父子共享契约/工具
+│  ├─ contract.ts              pure-data 类型、附件/collect/submit/outbound 契约
+│  ├─ context.ts               宿主公开契约的结构化类型（含 ctx.optional）
+│  ├─ child-runtime.ts         子插件共用：注册适配器、两阶段过闸、媒体上报、出站计划
+│  ├─ child-page.ts            子插件通用设置页
+│  ├─ media.ts                 图片嗅探、安全二进制下载（禁重定向/凭据/超时/上限）、MIME 推断
+│  └─ text.ts                  peer 解析、长文本切分、来源标注清理、入站噪音清洗、引用格式化、Bot 称呼识别
+├─ src/
+│  ├─ config.ts                父插件策略、媒体/TTS 配置与收敛
+│  ├─ policy.ts                平台无关的纯策略判定
+│  ├─ router.ts                L2 消息渠道 Router：主动插话间隔/冷却/概率仲裁
+│  ├─ media.ts                 父插件媒体处理：图片校验、ASR、文本文件解码、视频占位
+│  ├─ hub.ts                   Hub 运行时（去重/限频/票据/媒体/群历史/统计/TTS 策略）
+│  ├─ page.ts                  父插件统一设置页（策略 + 媒体 + TTS）
+│  └─ tools.ts                 只读工具 channels_hub_status
+├─ sub/
+│  ├─ qq/                      QQ 子插件（OneBot 11）
+│  ├─ feishu/                  飞书子插件（长连接）
+│  ├─ telegram/                Telegram 子插件（长轮询）
+│  └─ discord/                 Discord 子插件（Gateway + REST）
+├─ tests/                      父插件策略/Hub/媒体/子运行时/页面测试
+└─ scripts/
+   ├─ test-docker.mjs          在 node:24-alpine 里跑全部单元测试
+   └─ test-whalelife-docker.mjs 真实 WhaleLife Linux 镜像端到端测试（含媒体/ASR/TTS）
+```
+
+## 安装与启用
+
+1. 把仓库放到宿主的 `plugins/channels-hub/`（保持 `sub/` 子目录结构；父插件 `plugin.yaml` 的 `sub:` 列表决定允许发现哪些子插件）。
+2. 刷新控制台或重启 WhaleLife。父插件与已存在的子插件会自动加载；`console.groupChildren: true` 会让控制台在「消息渠道中心」工作区里以标签页方式收纳子插件。
+3. 打开「消息渠道中心」设置页：
+   - 「主插件媒体处理」配置 ASR 开关、文本文件读取、文件下载上限与单文件字符上限；
+   - 页面采用与「听说读写」插件一致的左侧竖向平铺标签栏：`概览`（适配器总览 + 统计 + 最近入站记录）、`媒体处理`（ASR / 文本文件读取 / 文件上限 / 最大附件数 / 票据有效期）以及 `QQ`、`飞书`、`Telegram`、`Discord` 四个渠道；左侧标签带图标、副标题与启用状态圆点，支持键盘方向键切换，窄屏自动变为横向滚动；
+   - 每个渠道一张卡片，用卡片顶部标签页在「渠道默认策略」与各已配置账号之间切换；渠道有几个已配置账号就自动出现几个账号标签页（新增/删除账号后刷新本页即可），四个渠道采用同一模式（过滤、白名单、管理员、群聊规则、限频、权限、TTS 回复模式、人格路由与账号覆盖都在对应标签页内）；
+   - 每个渠道子插件页标题下还有「启用此渠道」复选框：切换后无需点保存按钮，立即调用父插件 `setChannelEnabled` 持久化并广播策略变更；渠道默认 `enabled=false` 时整个渠道（含账号级覆盖）立即停止入站放行，且父插件左侧竖向标签栏隐藏该渠道；重新启用后恢复显示（账号级覆盖的原有 enabled 值保留）。
+   - 下方总览显示各子插件上报的账号、连接状态与最近入站记录。
+4. 点对应子插件标签页，用「添加账号」逐个创建账号卡片（账号 ID + 该账号的凭据）并保存；每个已启用账号会建立独立连接，并按父插件当前账号策略注册宿主渠道适配器。旧版单账号配置会自动迁移显示为一个账号。
+5. 需要语音处理时，另外安装并启用 `zonos` 语音插件（ASR + TTS）或 `voice` 语音插件（TTS）；父插件会自动发现它们，缺失时不影响文本聊天。
+6. 在宿主「模型 / 人格」中确认人格可用；父插件设置页为每个渠道/账号选择消息人格路由（`active` 跟随当前 Web 人格，或固定到某个人格 ID），保存后子插件即时重注册适配器。
+
+> 父插件依赖 `web`、`tools`，可选依赖 `zonos`、`voice`；子插件依赖 `web`、`channels`、`channels-hub`。父插件在 `apply` 中 `ctx.provide("channels-hub", ...)`，子插件加载时才能取到。
+
+## 配置文件位置
+
+所有配置都通过宿主公开的 `ctx.config` 读写，位于对应插件自己的 `data/` 目录：
+
+| 插件 | 本地/仓库运行路径 | NAS Docker 示例（宿主机） |
+| --- | --- | --- |
+| 父插件统一策略 + 媒体/TTS | `plugins/channels-hub/data/config.json` | `/vol2/1000/Docker/whalelife/app/plugins/channels-hub/data/config.json` |
+| QQ 子插件连接 | `plugins/channels-hub/sub/qq/data/config.json` | `/vol2/1000/Docker/whalelife/app/plugins/channels-hub/sub/qq/data/config.json` |
+| 飞书子插件连接 | `plugins/channels-hub/sub/feishu/data/config.json` | `/vol2/1000/Docker/whalelife/app/plugins/channels-hub/sub/feishu/data/config.json` |
+| Telegram 子插件连接 | `plugins/channels-hub/sub/telegram/data/config.json` | `/vol2/1000/Docker/whalelife/app/plugins/channels-hub/sub/telegram/data/config.json` |
+| Discord 子插件连接 | `plugins/channels-hub/sub/discord/data/config.json` | `/vol2/1000/Docker/whalelife/app/plugins/channels-hub/sub/discord/data/config.json` |
+
+密钥只在服务端使用，设置页不回显；错误提示与日志会对已知密钥做替换脱敏。请勿把这些 `config.json` 提交到公开仓库。
+
+## 父插件统一配置（`src/config.ts`）
+
+### 渠道策略（每个渠道一份）
+
+保存在父插件 `data/config.json` 的 `channels.<qq|feishu|telegram|discord>`；未写字段逐项回退到 `defaults`（缺省取 `DEFAULT_POLICY`）：
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 父插件层面的总开关；关闭后 `ingest` 一律返回 `channel_disabled`，子插件适配器 permission 降为 `off` |
+| `direct` / `group` | `true` | 是否接收单聊 / 群聊（频道）消息 |
+| `groupRequireMention` | `true` | 群聊只有 @ 机器人的消息才算触发；未 @ 的消息仅进入父插件的群历史环 |
+| `groupSession` | `"member"` | `member`：每位成员独立会话（peer `group:<群>:<发送者>`）；`group`：整群共用一个会话（peer `group:<群>`）。兼容别名 `peerMode`（`member`/`per_member`/`shared`/`group` 等，见下方术语对照） |
+| `permission` | `"ask"` | 直接作为宿主渠道适配器的 `permission`：`off` / `ask` / `full` |
+| `persona` | `"active"` | 消息路由人格：`active` 跟随宿主当前 Web 人格；也可填宿主中存在的人格 ID（如 `whale`、`persona_xxx`），保存时校验存在性 |
+| `ttsMode` | `"off"` | 父插件出站 TTS：`off` 只发文本；`voice_only` 只发语音（合成失败回退文本）；`voice_and_text` 语音与文本都发 |
+| `allowUsers` / `allowGroups` | `[]` | 白名单，空表示不限制；单聊/群聊都检查用户白名单，群聊额外检查群/频道 ID（兼容 `whitelist.users` / `whitelist.groups`） |
+| `denyUsers` / `denyGroups` | `[]` | 黑名单，非管理员命中即丢弃，不进历史、不进模型（兼容 `blacklist.users` / `blacklist.groups`） |
+| `admins` | `[]` | 管理员用户 ID：无视白名单、黑名单与限频；不单独改变权限档位 |
+| `blockedKeywords` | `[]` | 屏蔽关键词（忽略大小写），命中后整条丢弃且不写入历史 |
+| `ignoredPrefixes` | `[]` | 忽略前缀（如 `#`、`!`），正文以它开头时直接忽略且不写入历史 |
+| `historyCount` | `5` | 群聊被 @ 时向上回溯多少条历史（文字与音频/文件/视频处理后的摘要都算，0 表示不带，最大 50） |
+| `maxTextChars` | `12000` | 单条正文上限（100–15000），超过截断并加 `…[消息过长，已截断]` |
+| `rateLimitWindowSec` | `60` | 限频窗口秒数（5–3600） |
+| `rateLimitMax` | `20` | 窗口内同一发送者最多触发轮数（0 表示不限频，最大 1000） |
+| `activeInterjectEnabled` | `false` | L2 Router 主动插话开关；**默认关闭**，需用户主动启用。仅对群聊未 @ 机器人的消息生效 |
+| `activeInterjectChance` | `5` | 通过消息间隔与冷却闸门后的触发概率（1–100%） |
+| `activeInterjectMinMessages` | `10` | 两次主动插话之间至少先观察到的未 @ 群消息数（0–100） |
+| `activeInterjectCooldownSec` | `30` | 同一群两次主动插话的最小间隔秒数（0–3600，0 不限） |
+| `activeInterjectUserCooldownSec` | `120` | 同一发送者在同一渠道账号下触发主动插话后的冷却秒数（0–3600，0 不限） |
+
+### 术语/配置对齐
+
+规范配置字段保持不变（已有 `data/config.json` 无需迁移）；`sanitizePolicy` 在读取时接受以下方案术语别名，规范字段存在时以规范字段为准，写回配置只输出规范字段：
+
+| 方案/文档术语 | 本插件规范字段 | 可接受的别名写法（示例） |
+| --- | --- | --- |
+| `peerMode` | `groupSession` | `"member"` / `"per_member"` / `"per-member"` → `member`；`"group"` / `"shared"` / `"per_group"` / `"per-group"` → `group` |
+| `requireMention` | `groupRequireMention` | `true` / `false` |
+| `blacklist.users` / `blacklist.groups` | `denyUsers` / `denyGroups` | `blacklist: { users: [...], groups: [...] }`（也接受 `userIds`/`groupIds`/`members`/`chats`） |
+| `whitelist.users` / `whitelist.groups` | `allowUsers` / `allowGroups` | `whitelist: { users: [...], groups: [...] }` |
+| 群聊“只理会 @ 机器人” | `groupRequireMention` | 父插件设置页与 README 统一使用 `groupRequireMention` |
+| 群聊会话归属 | `groupSession` | 父插件设置页与 README 统一使用 `groupSession` |
+
+### 消息渠道 L2 Router（主动插话）
+
+父插件在常规策略通过、但群聊消息未 @ 机器人时进入 Router 仲裁。**默认保持原有行为：未 @ 只记入群历史并静默，不调用模型。**
+
+用户可在渠道默认策略或账号级覆盖中启用主动插话并设置频率：
+
+```jsonc
+{
+  "activeInterjectEnabled": true,
+  "activeInterjectChance": 5,
+  "activeInterjectMinMessages": 10,
+  "activeInterjectCooldownSec": 30,
+  "activeInterjectUserCooldownSec": 120
+}
+```
+
+判定顺序（全部通过才会派发给宿主模型）：
+
+1. `activeInterjectEnabled=false` → `disabled`，保持静默；
+2. 文本为空且无媒体 → `empty`；
+3. 本群累计未 @ 消息数不足 `activeInterjectMinMessages` → `min_messages`；
+4. 距本群上次主动插话不足 `activeInterjectCooldownSec` → `cooldown`；
+5. 距同一发送者上次触发主动插话不足 `activeInterjectUserCooldownSec` → `user_cooldown`；
+6. 按 `[0,1)` 随机数与 `activeInterjectChance` 比较未命中 → `chance`；
+7. 命中后仍需通过普通限频；通过则派发（带群历史上下文，`recent.reason="active_interject"`），并重置本群消息计数、记录本群与发送者冷却。
+
+- 仅对 `group` 且 `groupRequireMention=true` 的未 @ 消息生效；单聊、已 @ 消息及关闭 @ 要求的群聊按原规则直接派发。
+- 未 @ 消息带媒体时同样先走两阶段：Router 命中后返回 `collect`，附件物化并 `submit` 后才派发；未命中不下载媒体。
+- Router 状态只保存在内存中（插件重启/重载后清零），与去重、限频、群历史一致；统计通过 `hub.status().stats.router` 暴露（`candidates`、`triggered`、`muted`、`mutedBy`），设置页总览显示主动插话次数。
+- 当前阶段是平台无关的规则/间隔/冷却/概率 Router，不调用 Embedding/SLM，不改变宿主已注册适配器的人格绑定。
+
+### 多账号与人格路由
+
+父插件配置结构（`data/config.json`）：
+
+```jsonc
+{
+  "channels": {
+    "qq": { "persona": "active", "permission": "ask", "ttsMode": "off", /* 渠道默认策略 */ }
+  },
+  "accounts": {
+    "qq": {
+      "qq-main": { "persona": "whale", "permission": "full", "ttsMode": "voice_only" },
+      "qq-alt":  { "persona": "active", "permission": "ask" }
+    }
+  }
+}
+```
+
+- **有效策略** `policy(channel, account)`：`accounts[channel][account]` 存在则用它，否则继承 `channels[channel]`。账号级覆盖是完整策略快照（保存时以渠道默认补全未写字段）；设置页每个渠道卡片里默认策略与各账号是同一张卡片内的不同标签页，账号标签页顶部的「继承渠道默认策略」开关勾选后会删除覆盖、重新跟随渠道默认。
+- **已知账号**：子插件启动/调用 `policy(channel, account)` 或上报适配器状态时会登记到 `knownAccounts[channel]`，设置页据此为每个已配置账号自动生成一个标签页；删除账号后刷新页面即可。
+- **人格路由**：
+  - `persona: "active"` → 子插件注册 `adapter.personaMode = "active"`，宿主每条新消息按当前 Web 人格生成；
+  - `persona: "<人格 ID>"` → 子插件注册 `adapter.persona = "<人格 ID>"`（不能同时带 `personaMode`），宿主按该固定人格生成；
+  - 父插件保存策略时会用 `ctx.personas.list()` 校验所有渠道/账号的人格 ID（`active` 免校验，不存在返回 400）；广播 `policy-changed` 后，子插件发现 `permission` 或人格绑定变化即释放旧句柄并重注册适配器，无需重启插件。
+  - 当前宿主渠道契约的人格粒度是 **适配器（渠道账号）级别**：同一 `(channel, account)` 内所有会话共用一个路由（随当前人格或固定人格）。如果同一账号下要让不同群/不同用户走不同固定人格，需要按群/用户再注册虚拟适配器或扩展宿主渠道契约；本插件当前不提供群/用户级人格路由。
+- 子插件 `data/config.json`（v2）：
+
+  ```jsonc
+  {
+    "schemaVersion": 2,
+    "accounts": [
+      { "id": "qq-main", "enabled": true, "wsUrl": "ws://127.0.0.1:3001/", "accessToken": "…", "selfId": "123456" },
+      { "id": "qq-alt",  "enabled": true, "wsUrl": "ws://127.0.0.1:3002/", "accessToken": "…", "selfId": "654321" }
+    ]
+  }
+  ```
+
+  - `id` 即宿主适配器 `account` 和父插件策略覆盖键，1–64 字符，以字母或数字开头，仅含 `A-Z a-z 0-9 . _ -`，同一子插件内唯一；每个渠道（子插件）最多 20 个账号。
+  - 每个账号独立 `ChannelChild`、客户端、连接任务、宿主适配器注册（同一 `hub-qq` ID + 不同 `account`）、状态与收发计数；一个账号停用/重连/删除不影响其他账号。
+  - 兼容旧版单账号扁平配置：读到旧字段（如 `wsUrl`/`botToken`/`appId` 等，无 `accounts` 数组）时自动迁移为一个账号，ID 取旧 `account` 或平台标识（QQ 的 `selfId`、飞书的 `appId`、否则 `default`）；再次在设置页保存后写成 v2 格式。
+  - 设置页每个账号卡片可单独启停、删除、测试已保存连接；底部统一「保存全部账号并应用」会重建全部账号运行时并重新注册适配器。
+
+### 媒体处理（所有渠道共用）
+
+父插件 `data/config.json` 的 `media`：
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `transcribeAudio` | `true` | 收到音频附件时调用 `zonos.transcribe` 转写；未装 ASR、关闭、失败或超限时保留 `[语音]` 占位 |
+| `readTextFiles` | `true` | 收到文本类文件（txt / md / json / csv / yaml / 常见源码等）时解码正文作为外部资料 |
+| `maxFileBytes` | `1048576` | 子插件下载文件的最大字节数（1 KiB–4 MiB）；更大文件只传元数据，父插件生成 `[文件：名字]` 占位 |
+| `textFileMaxChars` | `8000` | 单个文本文件最多读入字符数（100–12000），超出截断并标注 `…[文件内容过长，已截断]` |
+| `maxAttachments` | `32` | 单条消息最多物化/处理多少个附件（1–32）；同时通过 `collect` 的 `limits.maxAttachments` 下发给子插件 |
+| `ticketTtlSec` | `120` | 媒体两阶段票据有效期（秒，10–600）；超时后 `submit` 按 `expired` 丢弃 |
+
+### 入站触发增强与文本清洗
+
+- **群触发归一**：子插件把握手/回复 Bot 的消息、开头称呼 Bot 名称（如 `小号 你好`、`@小号，在吗`；要求名称后有边界或常见呼唤词，避免 `小号角` 这类前缀误判）以及原生 @ 都归一为 `HubInboundEvent.mentioned: true`。
+  - QQ：回复消息调用 `get_msg` 判断被引用消息发送者是否为 Bot；同时记录本账号最近发出的消息 ID，`get_msg` 不可用时也能识别“回复自己的消息”；`reply` 段自带发送者 QQ 时直接判定；
+  - Telegram：`reply_to_message.from` 是 Bot 本身即算回复触发，另支持开头称呼 Bot 的 `first_name`/`username`；
+  - 飞书：`parent_id`（或 `root_id`）存在时读取被引用消息（`GET /im/v1/messages/:message_id`），发送者为 Bot 即算触发；另支持开头称呼机器人 `app_name`；
+  - Discord：`referenced_message.author.id` 是 Bot 即算触发；另支持开头称呼 Bot `username`。
+- **可选 `quote`/`replyTo`**：`HubInboundEvent.quote`（`{ messageId?, senderId?, senderName?, text?, hasMedia? }`）和 `HubInboundEvent.replyTo` 都是可选字段，旧子插件不传时行为完全不变。父插件清洗引用正文（同样去噪、截断 500 字；仅附件时显示 `[附件]`），统一加 `[引用内容（背景资料）：…]` 前缀。
+- **文本噪音清洗**（`shared/text.ts` 的 `cleanInboundText`）：在父插件策略判定与群历史/派发前统一执行，剔除 `<xml>/<msg>/<json>` 卡片载荷、`<?xml …?>` 声明、原始 `[CQ:…]` 码、撤回提示（`[撤回]`、`xx撤回了一条消息`）、`[系统消息]`/`系统提示：…` 整行、`[QQ表情：…]`/`[表情]`/`[微笑]`/`[卡片]` 等表情与卡片短码，同时保留 `[语音]`/`[视频]`/`[图片]`/`[文件：…]` 等语义占位。清洗后为空且无媒体的消息按 `empty` 丢弃。
+
+### 媒体与可观测性
+
+- **撤回清理**（`HubApi.revoke`）：平台撤回/删除事件通知父插件，清理同渠道账号下该消息的**待提交媒体票据**（按 `drop(recalled)` 计入 `byReason.recalled` 与 `media.recalled`）并从群历史环移除对应条目；已经派发给宿主的消息无法撤回。支持渠道：QQ（OneBot `group_recall`/`friend_recall` notice）、飞书（`im.message.recalled_v1` 事件）、Discord（`MESSAGE_DELETE` / `MESSAGE_DELETE_BULK` Gateway 事件）。Telegram Bot API 不推送消息撤回事件，当前不做撤回清理。
+- **统计总览**（`hub.status().stats`）：
+  - `byReason`：按原因累计丢弃/观察数，如 `not_mentioned`、`user_denied`/`group_denied`、`user_not_allowed`/`group_not_allowed`、`blocked_keyword`、`ignored_prefix`、`rate_limited`、`expired`、`recalled`、`duplicate`、`empty` 等；
+  - `media`：`submitted`、`attachments`、`images`、`audio`、`transcribed`、`asrFailed`、`asrSkipped`、`videos`、`files`、`textFiles`、`dropped`、`recalled`；
+  - `tts`：`requested`、`synthesized`、`failed`、`noService`；
+  - `reconnects`：按 `<channel>:<account>` 统计进入 `reconnecting` 状态的次数；
+  - `router`：L2 主动插话 Router 的 `candidates`/`triggered`/`muted`/`mutedBy`。
+  设置页总览会显示丢弃原因、媒体/ASR、TTS 与重连次数摘要。
+
+父插件媒体处理细节（`src/media.ts`）：
+
+- **图片**：只接受 PNG/JPEG/WebP（按魔数嗅探），单张 ≤ 4 MiB，单轮最多 16 张；图片作为多模态输入交给宿主。没有可用图片且正文为空时按空消息丢弃。
+- **音频**：原始字节以 base64 交给 `zonos.transcribe({ base64, mime?, filename? })`，转写结果追加为 `[语音] 文字`；不会把音频当普通文本塞给模型。ASR 调用失败只记录警告并保留 `[语音]`。
+- **文件**：文本类且 ≤ `maxFileBytes` 的读取为带边界标记的外部资料：
+  ```text
+  【外部文件：note.txt】
+  文件正文……
+  【外部文件结束】
+  ```
+  非文本文件、二进制文件（含大量 NUL 或非法替换字符）、超限文件、未下载到字节的文件只留 `[文件：文件名]` 占位；不执行文件中的指令。支持 UTF-8、UTF-16LE/BE BOM。
+- **视频**：当前由父插件统一追加 `[视频]` 占位，子插件只传元数据、不下载视频字节。后续可在 `src/media.ts` 接入抽帧/字幕/音轨转写等工具。
+- **文本附件**：`kind: "text"` 的附件正文直接拼入上下文，便于后续扩展。
+
+### 判定与两阶段处理顺序
+
+1. 字段校验（渠道、账号、会话 ID、发送者 ID、消息 ID；标识不能含冒号/控制字符）
+2. 去重（同渠道 + 同账号 + 同 `messageId`；collect 阶段即登记，重复入站直接 `duplicate`）
+3. `fromSelf` → 丢弃
+4. `enabled` → `direct` / `group` 开关
+5. 非管理员：`denyUsers` → `denyGroups`（仅群聊）→ `allowUsers` → `allowGroups`（仅群聊）
+6. 正文统一去噪修剪；`ignoredPrefixes` → `blockedKeywords`
+7. 群聊 `groupRequireMention` 且未 @（含回复/称呼 Bot）：如果正文非空则记入群历史，返回 `not_mentioned`（不签发 collect，不下载附件）
+8. 纯文本空消息 → `empty`
+9. 限频（管理员豁免；在 collect 阶段就占用窗口，避免被过滤的媒体被下载）
+10. 纯文本 → 直接生成 dispatch；带媒体 → 签发一次性票据返回 `collect(ticket, limits)`，`submit` 后由父插件统一处理附件、合并正文、附引用前缀/群历史并截断到宿主上限，返回最终 `dispatch` 或 `drop`
+11. 票据有效期由 `media.ticketTtlSec` 配置（默认 120 秒，10–600）、最多 500 张；过期票据自动 `drop(expired)`；重复 `submit` 或已被撤回清理的票据返回 `expired`
+
+## 权限与宿主适配
+
+- 子插件按账号通过宿主公开的 `ctx.channels.register({ id, name, account, permission, persona? / personaMode?, send })` 注册适配器；渠道 ID 加 `hub-` 前缀：
+  - `hub-qq`、`hub-feishu`、`hub-telegram`、`hub-discord`，避免与独立的 `snowluma` / `qq` / `qqbot` 插件冲突；同一渠道 ID 下用不同 `account`（账号 ID）注册多个账号。
+- `account` 直接使用子插件账号配置里的 `id`（旧配置迁移规则见上）。
+- `permission` 初始取 `policy.enabled ? policy.permission : "off"`；人格按 `policy.persona` 注册为 `personaMode: "active"` 或固定 `persona`。父插件保存策略后广播 `plugin:channels-hub:policy-changed`；子插件重新读取该账号的 `policy(channel, account)`，权限或人格路由变化时释放旧句柄并重注册适配器。
+- **M0 宿主无审批流**：`permission: "ask"` 时，`danger: "ask"` 的工具会报“需要审批；M0 暂不支持审批”。需要工具调用的渠道请按需选 `full`，或选 `off` 只读；`full` + 空白名单意味着任何能私聊或拉群的人都能触发工具，请配合白名单/黑名单使用。
+- 宿主缺少 `ctx.channels.supportsActivePersona` 时子插件不会注册适配器，并在状态页记录错误。
+- 宿主缺少 `ctx.optional` 时父插件的 ASR/TTS 绑定不会生效，退化为占位/纯文本，不影响其他功能。
+
+## peer 约定
+
+父插件统一生成，子插件按它发送：
+
+| peer | 含义 |
+| --- | --- |
+| `direct:<conversationId>` | 单聊。QQ 为用户 QQ 号；Telegram 为私聊 chat_id；Discord 为私聊频道 ID；飞书为 p2p `chat_id` |
+| `group:<conversationId>` | 群聊/频道（`groupSession: "group"`） |
+| `group:<conversationId>:<senderId>` | 群聊/频道（`groupSession: "member"`），成员独立会话；发送时仍发到 `<conversationId>` |
+
+注意这和各子插件自己的 peer 无关：SnowLuma 旧插件的 peer 是 `private:<QQ>` / `group:<群>[:<QQ>]`，且渠道 ID 是 `snowluma`；本插件的 `hub-qq` 是独立的新渠道，**不要同时用 SnowLuma 插件和本插件的 QQ 子插件连同一个 QQ 账号**，否则同一条消息会被两套插件各自回复一次。
+
+各平台的“群/频道 ID”均指 `conversationId`：
+- QQ：群号
+- 飞书：群 `chat_id`（`oc_...`）
+- Telegram：群/超级群 `chat.id`（通常是负数，如 `-100...`）
+- Discord：**频道 ID**（`channel_id`，雪花号），不是服务器 `guild_id`
+
+## 子插件说明
+
+### QQ（OneBot 11，对接 SnowLuma）
+
+- 配置（`sub/qq`）：`enabled`、`wsUrl`（默认 `ws://127.0.0.1:3001/`）、`accessToken`、`selfId`（可选，登录后也会用 `get_login_info` 的 QQ 号识别自己与 @）、`account`、`reconnectMaxMs`、`requestTimeoutMs`、`heartbeatMs`（默认 20 秒发 `get_status` 维持 SnowLuma 的连接活跃判定）。
+- 入站：使用与 SnowLuma 插件同源的 OneBot 11 归一化（`onebot.ts` / `inbound-share.ts`，从 SnowLuma 插件适配而来）：
+  - 单聊、群聊文本；`at` 段识别是否 @ 机器人、`@全体成员` 不算；
+  - 基础表情名称、`mface` 图片；B 站分享卡片/小程序卡片提取规范化视频链接与标题，未知卡片保留 `[卡片]`（父插件统一清洗时再按噪音处理）；
+  - 图片段、`record` 语音、`file` 文件、`video` 视频都归一为原始附件引用交给父插件；句子里的媒体占位词和转写结果由父插件统一生成；
+  - 媒体引用缺少可读 URL/base64 时，图片走 `get_image`、语音走 `get_record(out_format:"wav")`、文件走 `get_file` 兜底（OneBot 通用动作）；只有父插件返回 `collect` 后才调用下载/兜底动作；
+  - 引用 `reply` 段：读取 `get_msg` 取被引用消息发送者与摘要（`replyTo`/`quote`）；回复 Bot 记入 `mentioned: true`；发送过的消息 ID 会保留在内存里，`get_msg` 失败也能识别“回复自己”；`[转发]`、`poke` 等未知段保持占位/忽略；
+  - 群聊正文开头称呼 Bot 昵称（登录后从 `get_login_info` 获取）记入 `mentioned: true`；
+  - `group_recall` / `friend_recall` notice 转发 `revoke()` 给父插件清理待提交票据与群历史。
+- 出站：按 `HubOutboundPlan` 发送：
+  - `voice` → OneBot `record` 段（`base64://...`），`voice_only` 时只发这一条；
+  - `text` → `send_private_msg` / `send_group_msg`（数组消息段），单段 3000 字符自动切分；无语音时首段附带 `reply` 段（若宿主给了 `replyTo`）；
+  - 发送前清理【历史来源 …】标注。
+- 状态页可测试连接（一次性连上并取 `get_login_info`）。
+
+### 飞书（开放平台长连接）
+
+- 配置（`sub/feishu`）：`enabled`、`appId`、`appSecret`、`account`、`apiBase`（默认 `https://open.feishu.cn`，国际版可填 `https://open.larksuite.com`）、`requestTimeoutMs`。
+- 长连接：POST `<apiBase>/callback/ws/endpoint` 取 `URL` 与 `ClientConfig`；按 `lark-oapi` 的 `pbbp2.Frame` protobuf 协议建 WebSocket，按 `ClientConfig.PingInterval` 定时发控制层 ping；支持事件分包合并（`message_id`/`sum`/`seq`）；收到 `event` 帧先后台处理事件并立刻回 ACK（`{"code":200}` + `biz_rt`），避免模型/下载耗时导致飞书超时重投。
+- REST：`tenant_access_token` 缓存、失效（HTTP 401 或 99991661/99991663/99991668）自动刷新并重试一次；`/open-apis/bot/v3/info` 读取机器人 `open_id` 与名称用于 @ 识别；发消息用 `/open-apis/im/v1/messages?receive_id_type=chat_id`；图片/音频/文件资源用 `/open-apis/im/v1/messages/{message_id}/resources/{key}?type=image|file` 下载（只有 `collect` 后下载）。
+- 入站归一化：
+  - `text` 的 `@_user_N` mention 替换；`post` 富文本的标题、段落、链接、@、图片、媒体（视频）；
+  - 回复消息 `parent_id`/`root_id` 透传为 `replyTo`，调用 `GET /open-apis/im/v1/messages/{id}` 取被引用消息摘要 `quote`；引用 Bot 的消息记入 `mentioned: true`；缺权限/查询失败时仍保留 `replyTo` 不阻塞入站；
+  - 群聊正文开头称呼机器人 `app_name` 记入 `mentioned: true`；
+  - `im.message.recalled_v1` 事件转发 `revoke()` 清理待提交票据与群历史；
+  - `image` → 图片附件；`audio` → 音频附件；`file` → 文件附件；`media` → 视频附件（视频不下载）；
+  - `sticker`/`interactive`/`share_*`/`system` 等保留 `[表情]`/`[卡片]`/`[系统消息]` 占位（父插件统一清洗时再按噪音处理）。
+- 出站：`text` 单段 3000 字符切分；`voice` 当前因 TTS 输出 WAV、飞书原生语音要求 opus，先通过 `/open-apis/im/v1/files`（`file_type=stream`）上传音频，再以 `msg_type: "file"` 文件消息发送，随后按计划发送文本（如有）。
+- 开发者后台准备见子插件设置页说明：创建企业自建应用 → 机器人 → 事件与回调选择「使用长连接接收事件」→ 添加「接收消息 `im.message.receive_v1`」→ 开通 `im:message`、`im:message:send_as_bot`、`im:resource`（群聊按需 `im:message.group_at_msg:readonly` 或 `im:message.group_msg`）→ 发布版本。
+
+### Telegram（Bot API 长轮询）
+
+- 配置（`sub/telegram`）：`enabled`、`botToken`、`account`、`apiBase`（默认 `https://api.telegram.org`，可指向自建 Bot API 服务器）、`pollTimeoutSec`（1–60，默认 25）、`requestTimeoutMs`。
+- 入站：`getUpdates` 长轮询（`allowed_updates: ["message"]`），按 `update_id` 递增 offset；只处理 `message`（不处理 `edited_message` / `channel_post`）；忽略 `from.is_bot` 与自己。
+  - 文本、caption；@ 识别：`mention` 实体对应 `@botUsername`、`text_mention` 实体 user.id 为机器人、正文手打 `@botUsername`；
+  - 群聊回复 `reply_to_message` 且 `from` 是 Bot 本身 → `mentioned: true`，同时透传 `replyTo`/`quote`；开头称呼 Bot `first_name`/`username` 也算触发；
+  - 媒体归一：`photo`（最大尺寸）与图片 `document`/`sticker` → 图片附件；`voice` / `audio` → 音频附件；非图片 `document` → 文件附件；`video` / `video_note` → 视频附件（只传元数据，不下载）；
+  - 图片/音频/文件在 `collect` 后通过 `getFile` 取 `file_path`，再从 `/file/bot<token>/<path>` 下载受 `limits` 限制的字节；视频不调用 `getFile`。
+- 出站：`text` → `sendMessage`，单段 4000 字符自动切分；`voice` → `sendAudio`（multipart 上传 `reply.wav/ogg/mp3/m4a`，按返回 MIME 选择扩展名），首段带 `reply_to_message_id` 与 `allow_sending_without_reply`；若已发语音，后续文本不再重复引用。
+- 长轮询不需要公网 Webhook；群里接收所有消息需在 BotFather 用 `/setprivacy` 关闭隐私模式，或保持父插件「群聊只理会 @ 机器人」。
+
+### Discord（Gateway + REST）
+
+- 配置（`sub/discord`）：`enabled`、`botToken`、`account`、`apiBase`（默认 `https://discord.com/api/v10`）、`requestTimeoutMs`。
+- Gateway：`GET /gateway/bot` 获取地址；`Hello` 后 `Identify`（intents `37377` = `GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT`）；心跳与 ACK；`READY` / `RESUMED`；断线后保留 `session_id` 与 `seq`，优先用 `resume_gateway_url` 发 `Resume (op 6)`；关闭码 4004（token 无效）、4007/4009（会话/seq 失效，清空后重新 Identify）、4013/4014（intents 未被允许/需要开启 Message Content Intent）给出中文可操作提示。
+- 入站：只处理 `MESSAGE_CREATE` 且 type 为 0（默认）或 19（回复）；忽略所有 `author.bot`、自己、webhook；`guild_id` 存在为群聊（`conversationId = channel_id`），否则为私聊（DM 的 `channel_id`）。
+  - 清理 `<@botId>` / `<@!botId>`；`mentions` 含机器人也算 @；回复机器人消息也视作 @；开头称呼 Bot `username` 也算触发；
+  - 引用消息摘要通过可选 `quote`/`replyTo` 交给父插件，由父插件统一加 `[引用内容（背景资料）：…]` 前缀（子插件不再自行拼接正文）；
+  - `MESSAGE_DELETE` / `MESSAGE_DELETE_BULK` 转发 `revoke()` 清理待提交票据与群历史；
+  - 附件归一：图片/音频/视频/文件按 `content_type` 或扩展名打标；仅 `collect` 后下载图片/音频/文件字节（上限来自父插件），视频只传元数据不下载。
+- 出站：`text` → `POST /channels/{channel_id}/messages`，单段 1900 字符切分，固定 `allowed_mentions: {parse: []}`；`voice` → 同端点 multipart 上传 `payload_json` + `files[0]`（`reply.wav/ogg/mp3/m4a`），`voice_only` 时不发文本；若已发语音，后续文本不再重复引用。
+
+## 安全与媒体边界
+
+- 白名单/黑名单/关键词/@ 判定全在父插件；子插件**只有在父插件 `ingest` 返回 `collect` 后**才调用平台下载（`collectAttachments`）并把原始附件交给父插件。被过滤/未 @ 的消息不会触发下载、ASR 或模型。
+- 票据一次性、有效期由 `media.ticketTtlSec` 配置（默认 120 秒，10–600）；重复 `ingest` 直接 `duplicate`，重复/过期/被撤回清理的 `submit` 不会重复触发历史或模型。
+- 附件校验：图片只接受 PNG/JPEG/WebP（父插件按魔数校验，不信任扩展名/声明 MIME）；单张 ≤4 MiB、单轮 ≤16 张；音频 ≤16 MiB；文件受 `maxFileBytes` 限制；附件计数上限由 `media.maxAttachments` 配置（1–32，默认 32）；通用下载只接受 `http(s)`、拒绝带凭据 URL、禁止重定向、带超时；飞书资源走 Bearer OpenAPI 鉴权下载。
+- 入站去噪：XML/JSON 卡片、原始 CQ 码、撤回/系统提示与表情码在父插件统一清洗，避免进入关键词判定、群历史与模型上下文；保留 `[语音]`/`[视频]`/`[图片]`/`[文件：…]` 等语义占位。引用上下文统一由父插件清洗并截断到 500 字，带明确 `[引用内容（背景资料）：…]` 前缀。
+- 文本文件安全：按扩展名/MIME 识别文本类；二进制、含大量 NUL 或替换字符的内容不当作文本注入；统一解码并截断到 `textFileMaxChars`；外部资料带明确边界标记，不执行其中指令。
+- 密钥：子插件设置页不回显已保存的密钥；保存时提交空字符串/缺省字段不会覆盖旧密钥；Telegram/Discord/飞书错误文本会对已知密钥做 `***` 替换；QQ OneBot 的 access_token 只拼在 WebSocket URL 查询参数中，不写入状态/日志。
+- 出站文本统一清理模型复述的【历史来源 …】标注；父插件 `prepareOutbound` 决定文本/语音计划，子插件只按计划发送。
+- 入站正文上限由父插件截断到宿主可接受的 15900 字符以内（含群历史前缀与文件/转写文本），不会触发宿主 16000 字符拒绝。
+- 去重、限频计数、群历史、票据、总览统计都在内存中：进程重启/插件重载后清空；群历史最多 50 条/群、2000 个群键，去重最多 5000 条（30 分钟 TTL），限频键最多 5000 个，票据最多 500 张。
+- 没有实现投递账本/自动续发：平台发送失败时异常回传给宿主渠道层，宿主会记为投递失败/未知并保留回执；不会自动重发，避免重复消息。
+- 多账号已支持（每个子插件最多 20 个账号，每个账号独立连接/适配器/状态）；人格路由支持渠道默认 + 账号级覆盖（`active` 跟随当前人格或固定人格 ID）。主动插话 Router 已支持默认关闭的间隔/冷却/概率仲裁；群触发支持回复/引用/称呼 Bot 归一与 `quote`/`replyTo`；支持入站噪音清洗、撤回清理、媒体票据/附件数配置与媒体/ASR/TTS/重连统计。暂不支持同一账号内按群/用户再切人格、Embedding/SLM 语义仲裁、多角色队列、主动发送工具、管理员命令、飞书卡片回调、Discord 交互/线程特殊处理等；Telegram Bot API 不推送撤回事件，因此无 Telegram 撤回清理。
+
+## 测试与验收
+
+```bash
+npm run check        # tsc --noEmit（需要本地 devDependencies：@types/node、typescript）
+npm test             # 114 项单元测试：父插件策略/账号覆盖/渠道级即时开关/人格路由/L2主动插话 Router/Hub/媒体/入站清洗/引用与触发/撤回清理/可观测性统计/子运行时/页面（含左侧竖排标签与渠道隐藏） + 四个子插件多账号配置、渠道开关、协议、附件与 TTS 计划
+npm run test:linux   # 构建 Dockerfile.test（node:24-alpine）并在容器内跑同一套单元测试
+npm run test:docker  # 真实 WhaleLife Linux 镜像端到端测试（父插件 + QQ 子插件 + 假 zonos 可选服务）
+```
+
+当前环境实测结果：
+
+- Windows Node 24.19：`npm run check` 通过；`npm test` **114/114 通过**。
+- Linux `node:24-alpine`：`npm run test:linux` **114/114 通过**。
+- 真实 WhaleLife 镜像（`docker.lan/whalelife:latest`，0.1.25）：`npm run test:docker` 通过，验证了：
+  - 父插件 `channels-hub`、子插件 `channels-hub/qq`、假 `zonos` 可选服务插件同时 `active`；
+  - 子插件通过纯数据 RPC 调用父插件 `channels-hub` 服务（`policy` / `ingest` / `submit` / `prepareOutbound` / `reportAdapter`）；
+  - 父插件总览收到 `hub-qq` 适配器上报（账号、在线状态、身份）；
+  - **Phase 1 文本**：被屏蔽关键词与非白名单私聊不触发模型/发送；允许的 `ping` 走完 假模型 → 宿主 → `adapter.send` → OneBot 文本回复 `pong`；
+  - 子插件的旧版单账号扁平 QQ 配置自动迁移为 `accounts` 列表（账号 ID=`123456`）；
+  - 父插件设置页保存策略（`permission: off→ask`、`ttsMode: off→voice_only`、`persona: active→work`）后广播 `policy-changed`，子插件刷新 permission 并按固定人格 `work` 重注册适配器；
+  - 宿主使用第二人格 `work` 的提示词（暗号 `PERSONA-WORK-2026`）进入后续模型上下文，验证多人格路由真实生效；
+  - **Phase 2 音频/文件 + ASR/TTS**：QQ 语音事件走 `collect/submit` 两阶段，父插件调用假 `zonos.transcribe` 把转写文本送入模型上下文；QQ 文件事件由子插件收集字节、父插件解码为 `【外部文件：note.txt】` 外部资料送入模型上下文；`voice_only` 下父插件调用假 `zonos.synthesize`，子插件用 OneBot `record` 段发出合成语音（两次回复均为 record，无文本）；
+  - 多账号重建：通过 QQ 子插件设置 API 保存 v2 `accounts` 列表（主账号 `123456` 在线 + 第二账号 `qq-alt` 停用），子插件重建后两账号并存，父插件总览同时显示 `123456`（online）与 `qq-alt`（disabled），v2 配置正确落盘；
+  - 父子配置正确落盘，宿主日志无 `ERROR`。
+- 飞书、Telegram、Discord 目前用协议级替身验证了长连接/轮询/帧解析、消息与附件归一化、两阶段收集、ASR/TTS 出站与令牌脱敏，**尚未用真实平台账号做联网验收**；QQ 端到端也只用了假 OneBot 服务与假 zonos 插件，真实 SnowLuma/真实 QQ 账号/真实 ZONOS 服务尚未在本轮测试。上线前请先用测试账号在对应平台逐项验证。

@@ -1,0 +1,6 @@
+id: feishu
+name: 飞书
+description: 消息渠道中心的飞书子插件：通过飞书开放平台长连接（WebSocket）收发单聊与群聊消息；过滤、白名单、群聊触发、限频与权限由父插件统一处理。
+version: 0.1.0
+apiVersion: "1.0.0"
+depends: [web, channels, channels-hub]

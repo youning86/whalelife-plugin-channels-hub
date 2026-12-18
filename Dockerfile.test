@@ -1,0 +1,12 @@
+# Linux smoke test image for whalelife-plugin-channels-hub (pure Node.js, zero runtime dependencies).
+# Node 24 runs the TypeScript sources directly, so no npm install is needed inside the image.
+# Build: docker build -f Dockerfile.test -t channels-hub-test:linux .
+# Run:   docker run --rm channels-hub-test:linux
+ARG NODE_IMAGE=node:24-alpine
+FROM ${NODE_IMAGE}
+
+WORKDIR /app
+COPY . .
+RUN node --test --test-concurrency=1 tests/*.test.ts sub/*/tests/*.test.ts
+
+CMD ["node", "--test", "--test-concurrency=1", "tests/*.test.ts", "sub/*/tests/*.test.ts"]

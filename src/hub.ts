@@ -1,0 +1,634 @@
+/*! Copyright (c) 2026 iinukami and contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
+/**
+ * 父插件运行时（纯内存、平台无关）：
+ *   去重 → 策略判定 → 限频 → 媒体两阶段收集 → 主插件媒体处理（图片/ASR/文件/视频占位）
+ *   → 群历史上下文 → 生成 peer 与入站消息；出站经 prepareOutbound 套用 TTS 策略。
+ * 子插件通过纯数据 RPC 调用这里，不传递任何回调或平台对象。
+ */
+import { randomUUID } from "node:crypto";
+import {
+  CHANNEL_IDS,
+  CHANNEL_LABELS,
+  adapterIdFor,
+  type ChannelId,
+  type ChannelPolicy,
+  type HubAdapterReport,
+  type HubAdapterView,
+  type HubAttachment,
+  type HubChannelSwitchInput,
+  type HubDropReason,
+  type HubImage,
+  type HubInboundEvent,
+  type HubIngestResult,
+  type HubOutboundInput,
+  type HubOutboundPlan,
+  type HubRecentEvent,
+  type HubRevokeInput,
+  type HubRevokeResult,
+  type HubStatus,
+  type HubSubmitInput,
+} from "../shared/contract.ts";
+import { ATTACHMENT_LIMIT_COUNT, AUDIO_LIMIT_BYTES, IMAGE_LIMIT_BYTES } from "../shared/media.ts";
+import { sanitizeAccountId } from "../shared/accounts.ts";
+import { cleanInboundText, formatQuoteBlock, safePreview, stripSourceLabels, truncateText } from "../shared/text.ts";
+import {
+  clonePolicy,
+  cloneSettings,
+  sanitizeSettings,
+  type HubSettings,
+} from "./config.ts";
+import { processAttachments, type TranscribeFn } from "./media.ts";
+import {
+  MAX_HOST_TEXT,
+  cleanIdentifier,
+  decide,
+  limitText,
+  normalizeEvent,
+  type NormalizedEvent,
+} from "./policy.ts";
+import { ChannelRouter } from "./router.ts";
+
+type Logger = { info(message: string, detail?: unknown): void; warn(message: string, detail?: unknown): void; error(message: string, detail?: unknown): void };
+type HistoryEntry = { at: number; who: string; text: string; messageId?: string };
+
+export type SynthesizeFn = (input: { text: string }) => Promise<{ mime?: string; base64: string } | null>;
+
+export type HubMediaServices = {
+  transcribe?: TranscribeFn;
+  synthesize?: SynthesizeFn;
+};
+
+type Ticket = {
+  event: NormalizedEvent;
+  policy: ChannelPolicy;
+  expiresAt: number;
+  activeInterject?: boolean;
+};
+
+const SEEN_LIMIT = 5000;
+const SEEN_TTL_MS = 30 * 60 * 1000;
+const RECENT_LIMIT = 50;
+const HISTORY_KEYS_LIMIT = 2000;
+const HISTORY_TEXT_CHARS = 200;
+const TICKET_LIMIT = 500;
+
+function mediaLimits(settings: HubSettings["media"]): { image: number; audio: number; file: number; video: number; maxAttachments: number } {
+  return {
+    image: IMAGE_LIMIT_BYTES,
+    audio: AUDIO_LIMIT_BYTES,
+    file: settings.maxFileBytes,
+    video: 0,
+    maxAttachments: Math.max(1, Math.min(ATTACHMENT_LIMIT_COUNT, Math.floor(Number(settings.maxAttachments) || ATTACHMENT_LIMIT_COUNT))),
+  };
+}
+
+export function formatHistory(entries: HistoryEntry[]): string {
+  const lines = entries.map((entry) => {
+    const date = new Date(entry.at);
+    const hh = String(date.getHours()).padStart(2, "0");
+    const mm = String(date.getMinutes()).padStart(2, "0");
+    return "[" + hh + ":" + mm + "] " + entry.who + "：" + entry.text;
+  });
+  return [
+    "【群聊最近 " + entries.length + " 条，仅作上下文，不要逐条回复】",
+    ...lines,
+    "【以上是历史，下面是现在这条】",
+  ].join("\n");
+}
+
+export type HubOptions = {
+  settings: HubSettings;
+  save?: (settings: HubSettings) => Promise<void>;
+  logger?: Logger;
+  now?: () => number;
+  /** L2 Router 概率判定使用的随机源（测试可注入，默认 Math.random，应返回 [0,1)）。 */
+  random?: () => number;
+  /** 父插件可选媒体服务：ASR（transcribe）与 TTS（synthesize）；由宿主可选服务绑定注入。 */
+  media?: HubMediaServices;
+  /** 策略保存后通知子插件重新读取 permission；缺省不通知。 */
+  onPolicyChanged?: (channels: ChannelId[]) => void;
+};
+
+export class Hub {
+  settings: HubSettings;
+  #save: ((settings: HubSettings) => Promise<void>) | undefined;
+  #logger: Logger | undefined;
+  #now: () => number;
+  #media: HubMediaServices | undefined;
+  #onPolicyChanged: ((channels: ChannelId[]) => void) | undefined;
+  #router: ChannelRouter;
+  #adapters = new Map<string, HubAdapterView>();
+  #knownAccounts = new Map<ChannelId, Set<string>>();
+  #seen = new Map<string, number>();
+  #rates = new Map<string, number[]>();
+  #histories = new Map<string, HistoryEntry[]>();
+  #tickets = new Map<string, Ticket>();
+  #stats = {
+    total: 0,
+    dispatched: 0,
+    dropped: 0,
+    byReason: {} as Record<string, number>,
+    media: {
+      submitted: 0, attachments: 0, images: 0, audio: 0, transcribed: 0, asrFailed: 0, asrSkipped: 0,
+      videos: 0, files: 0, textFiles: 0, dropped: 0, recalled: 0,
+    },
+    tts: { requested: 0, synthesized: 0, failed: 0, noService: 0 },
+    reconnects: {} as Record<string, number>,
+  };
+  #recent: HubRecentEvent[] = [];
+
+  constructor(options: HubOptions) {
+    this.settings = sanitizeSettings(options.settings);
+    this.#save = options.save;
+    this.#logger = options.logger;
+    this.#now = options.now ?? Date.now;
+    this.#media = options.media;
+    this.#onPolicyChanged = options.onPolicyChanged;
+    this.#router = new ChannelRouter({ now: this.#now, random: options.random });
+  }
+
+  #policyFor(channel: ChannelId, account?: string): ChannelPolicy {
+    const base = this.settings.channels[channel] ?? this.settings.defaults;
+    const id = account === undefined ? null : sanitizeAccountId(account);
+    const selected = id ? (this.settings.accounts[channel]?.[id] ?? base) : base;
+    const effective = selected ?? this.settings.defaults;
+    // 渠道级总开关（channels[channel].enabled）禁用时，对整个渠道生效，覆盖账号级 enabled=true 的旧配置。
+    if (base.enabled === false && effective.enabled !== false) return { ...effective, enabled: false };
+    return effective;
+  }
+
+  #noteAccount(channel: ChannelId, account: string): void {
+    const id = sanitizeAccountId(account);
+    if (!id) return;
+    let set = this.#knownAccounts.get(channel);
+    if (!set) { set = new Set(); this.#knownAccounts.set(channel, set); }
+    if (set.size >= 200) {
+      const oldest = set.keys().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+    set.add(id);
+  }
+
+  policy(channel: ChannelId, account?: string): ChannelPolicy {
+    if (!CHANNEL_IDS.includes(channel)) throw Error("未知渠道：" + String(channel));
+    if (account !== undefined) {
+      const id = sanitizeAccountId(account);
+      if (!id) throw Error("账号 ID 无效：" + String(account));
+      this.#noteAccount(channel, id);
+    }
+    return clonePolicy(this.#policyFor(channel, account));
+  }
+
+  async updateSettings(next: unknown): Promise<HubSettings> {
+    const sanitized = sanitizeSettings(next);
+    if (this.#save) await this.#save(sanitized);
+    this.settings = sanitized;
+    this.#router.reset();
+    try { this.#onPolicyChanged?.([...CHANNEL_IDS]); }
+    catch (error: any) { this.#logger?.warn("通知渠道策略变更失败", { error: String(error?.message ?? error) }); }
+    return cloneSettings(sanitized);
+  }
+
+  /** 渠道级即时启停：只改 channels[channel].enabled，持久化并立刻广播策略变更（子插件权限/父插件入站判定立即生效）。 */
+  async setChannelEnabled(input: HubChannelSwitchInput): Promise<ChannelPolicy> {
+    if (!input || typeof input !== "object" || !CHANNEL_IDS.includes(input.channel)) throw Error("未知渠道");
+    if (typeof input.enabled !== "boolean") throw Error("enabled 必须是布尔值");
+    const next = sanitizeSettings(this.settings);
+    next.channels[input.channel] = { ...next.channels[input.channel], enabled: input.enabled };
+    if (this.#save) await this.#save(next);
+    this.settings = next;
+    this.#router.reset();
+    try { this.#onPolicyChanged?.([input.channel]); }
+    catch (error: any) { this.#logger?.warn("通知渠道策略变更失败", { error: String(error?.message ?? error) }); }
+    return clonePolicy(this.settings.channels[input.channel]);
+  }
+
+  #record(
+    channel: ChannelId,
+    account: string,
+    action: HubRecentEvent["action"],
+    data: { reason?: string; kind?: "direct" | "group"; peer?: string; sender?: string; preview?: string },
+  ) {
+    const event: HubRecentEvent = {
+      at: new Date(this.#now()).toISOString(),
+      channel,
+      account,
+      action,
+      ...(data.reason ? { reason: data.reason } : {}),
+      ...(data.kind ? { kind: data.kind } : {}),
+      ...(data.peer ? { peer: data.peer } : {}),
+      ...(data.sender ? { sender: data.sender } : {}),
+      ...(data.preview ? { preview: data.preview } : {}),
+    };
+    this.#recent.unshift(event);
+    if (this.#recent.length > RECENT_LIMIT) this.#recent.length = RECENT_LIMIT;
+  }
+
+  #drop(
+    event: { channel: ChannelId; account: string; kind?: "direct" | "group"; senderId?: string; text?: string },
+    reason: HubDropReason,
+    extra: { duplicate?: boolean; observed?: boolean } = {},
+  ): HubIngestResult {
+    this.#stats.dropped += 1;
+    this.#stats.byReason[reason] = (this.#stats.byReason[reason] ?? 0) + 1;
+    this.#record(event.channel, event.account, "drop", {
+      reason,
+      kind: event.kind,
+      sender: event.senderId,
+      preview: safePreview(event.text, 60),
+    });
+    return {
+      action: "drop",
+      channel: event.channel,
+      account: event.account,
+      reason,
+      ...(extra.duplicate ? { duplicate: true } : {}),
+      ...(extra.observed ? { observed: true } : {}),
+    };
+  }
+
+  /** 群历史按渠道+账号+群会话保存；成员独立会话只影响 peer，不把同一群里的其他人排除在上下文外。 */
+  #historyKey(event: NormalizedEvent): string {
+    return event.channel + "\0" + event.account + "\0group:" + event.conversationId;
+  }
+
+  #remember(event: NormalizedEvent, text: string): void {
+    const clean = truncateText(text.replace(/\s+/g, " ").trim(), HISTORY_TEXT_CHARS);
+    if (!clean) return;
+    const key = this.#historyKey(event);
+    let list = this.#histories.get(key);
+    if (!list) {
+      list = [];
+      this.#histories.set(key, list);
+      if (this.#histories.size > HISTORY_KEYS_LIMIT) {
+        const oldest = this.#histories.keys().next().value;
+        if (oldest !== undefined) this.#histories.delete(oldest);
+      }
+    }
+    list.push({ at: this.#now(), who: event.senderName || event.senderId, text: clean, messageId: event.messageId });
+    if (list.length > 50) list.splice(0, list.length - 50);
+  }
+
+  #rateLimited(event: NormalizedEvent, policy: ChannelPolicy, isAdmin: boolean): boolean {
+    if (isAdmin || policy.rateLimitMax <= 0) return false;
+    const now = this.#now();
+    const windowMs = policy.rateLimitWindowSec * 1000;
+    const key = event.channel + "\0" + event.account + "\0" + event.senderId;
+    const existing = this.#rates.get(key);
+    if (!existing && this.#rates.size >= 5000) {
+      const oldest = this.#rates.keys().next().value;
+      if (oldest !== undefined) this.#rates.delete(oldest);
+    }
+    const list = (existing ?? []).filter((at) => at > now - windowMs);
+    if (list.length >= policy.rateLimitMax) {
+      this.#rates.set(key, list);
+      return true;
+    }
+    list.push(now);
+    this.#rates.set(key, list);
+    return false;
+  }
+
+  #pruneTickets(): void {
+    const now = this.#now();
+    for (const [ticketId, ticket] of [...this.#tickets.entries()]) {
+      if (ticket.expiresAt > now) continue;
+      this.#tickets.delete(ticketId);
+      try { this.#drop(ticket.event, "expired"); }
+      catch { /* 统计失败不影响入站 */ }
+    }
+  }
+
+  #reserveTicket(event: NormalizedEvent, policy: ChannelPolicy, activeInterject = false): string {
+    this.#pruneTickets();
+    while (this.#tickets.size >= TICKET_LIMIT) {
+      const oldestId = this.#tickets.keys().next().value;
+      if (oldestId === undefined) break;
+      const oldest = this.#tickets.get(oldestId);
+      this.#tickets.delete(oldestId);
+      if (oldest) { try { this.#drop(oldest.event, "expired"); } catch { /* ignore */ } }
+    }
+    const ticketId = randomUUID();
+    this.#tickets.set(ticketId, {
+      event,
+      policy: clonePolicy(policy),
+      expiresAt: this.#now() + Math.max(10, Math.min(600, Math.floor(Number(this.settings.media.ticketTtlSec) || 120))) * 1000,
+      ...(activeInterject ? { activeInterject: true } : {}),
+    });
+    return ticketId;
+  }
+
+  #collectResult(event: NormalizedEvent, policy: ChannelPolicy, activeInterject: boolean): HubIngestResult {
+    const ticket = this.#reserveTicket(event, policy, activeInterject);
+    return {
+      action: "collect",
+      channel: event.channel,
+      account: event.account,
+      ticket,
+      limits: mediaLimits(this.settings.media),
+    };
+  }
+
+  async ingest(raw: HubInboundEvent): Promise<HubIngestResult> {
+    const event = normalizeEvent(raw, CHANNEL_IDS);
+    if (!event) {
+      const source = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
+      const channel = typeof source.channel === "string" && CHANNEL_IDS.includes(source.channel as ChannelId)
+        ? source.channel as ChannelId
+        : "qq";
+      const account = typeof source.account === "string" ? source.account.slice(0, 80) : "";
+      return this.#drop({ channel, account }, "invalid");
+    }
+
+    const now = this.#now();
+    const dedupeKey = event.channel + "\0" + event.account + "\0" + event.messageId;
+    const seenAt = this.#seen.get(dedupeKey);
+    if (seenAt !== undefined && seenAt + SEEN_TTL_MS > now) {
+      return this.#drop(event, "duplicate", { duplicate: true });
+    }
+    if (seenAt !== undefined) this.#seen.delete(dedupeKey);
+    this.#seen.set(dedupeKey, now);
+    if (this.#seen.size > SEEN_LIMIT) {
+      const oldest = this.#seen.keys().next().value;
+      if (oldest !== undefined) this.#seen.delete(oldest);
+    }
+
+    this.#stats.total += 1;
+    this.#noteAccount(event.channel, event.account);
+    const policy = this.#policyFor(event.channel, event.account);
+    const decision = decide(event, policy);
+    if (decision.action === "drop") return this.#drop(event, decision.reason);
+    if (decision.action === "observe") {
+      // L2 Router：未 @ 的群消息先经触发/冷却/概率仲裁；未命中默认保持静默并只记入群历史。
+      const routed = this.#router.evaluate(event, policy, decision.text);
+      if (routed.action === "mute") {
+        this.#remember(event, decision.text);
+        return this.#drop(event, "not_mentioned", { observed: true });
+      }
+      if (this.#rateLimited(event, policy, decision.isAdmin)) {
+        this.#remember(event, decision.text);
+        return this.#drop(event, "rate_limited");
+      }
+      this.#router.commit(event);
+      if (event.hasMedia) return this.#collectResult(event, policy, true);
+      return this.#dispatchEvent(event, policy, decision.text, [], { activeInterject: true });
+    }
+
+    if (this.#rateLimited(event, policy, decision.isAdmin)) {
+      return this.#drop(event, "rate_limited");
+    }
+
+    // 带媒体的消息：先由父插件放行并签发一次性票据；子插件物化附件后 submit，由父插件统一处理媒体。
+    if (event.hasMedia) return this.#collectResult(event, policy, false);
+
+    return this.#dispatchEvent(event, policy, decision.text, []);
+  }
+
+  #dispatchEvent(
+    event: NormalizedEvent,
+    policy: ChannelPolicy,
+    processedText: string,
+    images: HubImage[],
+    options: { activeInterject?: boolean } = {},
+  ): HubIngestResult {
+    const peer = event.kind === "direct"
+      ? "direct:" + event.conversationId
+      : policy.groupSession === "member" ? "group:" + event.conversationId + ":" + event.senderId : "group:" + event.conversationId;
+    const quotePrefix = formatQuoteBlock(event.quote);
+    let text = quotePrefix ? quotePrefix + processedText : processedText;
+    let historyApplied = false;
+    if (event.kind === "group" && policy.historyCount > 0) {
+      const recent = (this.#histories.get(this.#historyKey(event)) ?? []).slice(-policy.historyCount);
+      if (recent.length) {
+        text = formatHistory(recent) + "\n" + text;
+        historyApplied = true;
+      }
+    }
+    text = limitText(text, MAX_HOST_TEXT);
+    if (event.kind === "group") this.#remember(event, processedText);
+
+    this.#stats.dispatched += 1;
+    this.#record(event.channel, event.account, "dispatch", {
+      ...(options.activeInterject ? { reason: "active_interject" } : {}),
+      kind: event.kind,
+      peer,
+      sender: event.senderId,
+      preview: safePreview(processedText || event.text, 60),
+    });
+    const senderProfile = event.senderName ? { nickname: event.senderName } : undefined;
+    return {
+      action: "dispatch",
+      channel: event.channel,
+      account: event.account,
+      kind: event.kind,
+      peer,
+      messageId: event.messageId,
+      historyApplied,
+      ...(images.length ? { images } : {}),
+      message: {
+        peer,
+        sender: event.senderId,
+        ...(senderProfile ? { senderProfile } : {}),
+        messageId: event.messageId,
+        text,
+      },
+    };
+  }
+
+  async submit(input: HubSubmitInput): Promise<HubIngestResult> {
+    const ticketId = typeof input?.ticket === "string" ? input.ticket : "";
+    const ticket = ticketId ? this.#tickets.get(ticketId) : undefined;
+    if (!ticket) {
+      this.#stats.dropped += 1;
+      this.#stats.byReason.expired = (this.#stats.byReason.expired ?? 0) + 1;
+      return { action: "drop", channel: "qq", account: "", reason: "expired" };
+    }
+    this.#tickets.delete(ticketId);
+    if (ticket.expiresAt <= this.#now()) {
+      return this.#drop(ticket.event, "expired");
+    }
+    const processed = await processAttachments(input.attachments, ticket.event.text, {
+      settings: this.settings.media,
+      transcribe: this.#media?.transcribe,
+      logger: this.#logger,
+    });
+    const media = this.#stats.media;
+    const s = processed.stats;
+    media.submitted += 1;
+    media.attachments += s.attachments;
+    media.images += s.images;
+    media.audio += s.audio;
+    media.transcribed += s.transcribed;
+    media.asrFailed += s.asrFailed;
+    media.asrSkipped += s.asrSkipped;
+    media.videos += s.videos;
+    media.files += s.files;
+    media.textFiles += s.textFiles;
+    media.dropped += s.dropped;
+    if (!processed.text && processed.images.length === 0) {
+      return this.#drop(ticket.event, "empty");
+    }
+    return this.#dispatchEvent(ticket.event, ticket.policy, processed.text, processed.images, {
+      activeInterject: ticket.activeInterject === true,
+    });
+  }
+
+  async prepareOutbound(input: HubOutboundInput): Promise<HubOutboundPlan> {
+    const text = stripSourceLabels(typeof input?.text === "string" ? input.text : "");
+    if (!text.trim()) return { text };
+    if (!CHANNEL_IDS.includes(input?.channel)) return { text };
+    const policy = this.#policyFor(input.channel, input.account);
+    if (policy.ttsMode === "off") return { text };
+    this.#stats.tts.requested += 1;
+    const synthesize = this.#media?.synthesize;
+    if (!synthesize) {
+      this.#stats.tts.noService += 1;
+      return { text, ttsError: "未安装可用的 TTS 服务（zonos / voice）" };
+    }
+    try {
+      const audio = await synthesize({ text });
+      if (!audio || typeof audio.base64 !== "string" || !audio.base64) {
+        this.#stats.tts.failed += 1;
+        return { text, ttsError: "TTS 服务未返回音频" };
+      }
+      const mime = typeof audio.mime === "string" && audio.mime.trim() ? audio.mime.trim().slice(0, 80) : "audio/wav";
+      const keepText = policy.ttsMode === "voice_and_text";
+      this.#stats.tts.synthesized += 1;
+      return { text: keepText ? text : "", voice: { mime, base64: audio.base64 }, ttsApplied: true };
+    } catch (error: any) {
+      this.#stats.tts.failed += 1;
+      const message = String(error?.message ?? error).slice(0, 200);
+      this.#logger?.warn("父插件 TTS 合成失败，回退为文本回复", { channel: input.channel, error: message });
+      return { text, ttsError: message };
+    }
+  }
+
+  async reportAdapter(raw: HubAdapterReport): Promise<void> {
+    if (!raw || typeof raw !== "object" || !CHANNEL_IDS.includes(raw.channel)) throw Error("未知渠道");
+    const account = cleanIdentifier(raw.account, 200);
+    if (!account) throw Error("渠道账号无效");
+    const adapterId = typeof raw.adapterId === "string" && /^[a-z][a-z0-9-]{0,39}$/.test(raw.adapterId)
+      ? raw.adapterId
+      : adapterIdFor(raw.channel);
+    const key = adapterId + "\0" + account;
+    this.#noteAccount(raw.channel, account);
+    const state = typeof raw.state === "string" ? raw.state.slice(0, 40) : "unknown";
+    const detail = typeof raw.detail === "string" ? raw.detail.slice(0, 300) : "";
+    const identity = typeof raw.identity === "string" ? raw.identity.slice(0, 200) : "";
+    const name = typeof raw.name === "string" && raw.name.trim()
+      ? raw.name.trim().slice(0, 80)
+      : CHANNEL_LABELS[raw.channel];
+    const previous = this.#adapters.get(key);
+    if (state === "reconnecting" && previous?.state !== "reconnecting") {
+      const reconnectKey = raw.channel + ":" + account;
+      this.#stats.reconnects[reconnectKey] = (this.#stats.reconnects[reconnectKey] ?? 0) + 1;
+    }
+    this.#adapters.set(key, {
+      channel: raw.channel,
+      adapterId,
+      account,
+      name,
+      state,
+      detail,
+      identity,
+      updatedAt: new Date(this.#now()).toISOString(),
+    });
+  }
+
+  async removeAdapter(input: { channel: ChannelId; account: string }): Promise<void> {
+    if (!input || !CHANNEL_IDS.includes(input.channel)) throw Error("未知渠道");
+    const account = sanitizeAccountId(input.account);
+    if (!account) return;
+    this.#adapters.delete(adapterIdFor(input.channel) + "\0" + account);
+    this.#knownAccounts.get(input.channel)?.delete(account);
+  }
+
+  /**
+   * 平台撤回/删除事件：清理同渠道账号下该消息的待提交媒体票据（计为 drop/recalled）
+   * 并从群历史环移除对应条目；已派发给宿主的消息无法撤回。
+   */
+  async revoke(input: HubRevokeInput): Promise<HubRevokeResult> {
+    if (!input || typeof input !== "object" || !CHANNEL_IDS.includes(input.channel)) throw Error("未知渠道");
+    const account = sanitizeAccountId(input.account);
+    const messageId = typeof input.messageId === "string" ? input.messageId.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 200) : "";
+    if (!account || !messageId) return { clearedTickets: 0, removedHistory: 0 };
+    const conversationId = typeof input.conversationId === "string" && input.conversationId.trim()
+      ? cleanIdentifier(input.conversationId, 200) ?? ""
+      : "";
+    let clearedTickets = 0;
+    for (const [ticketId, ticket] of [...this.#tickets.entries()]) {
+      if (ticket.event.channel !== input.channel || ticket.event.account !== account || ticket.event.messageId !== messageId) continue;
+      if (conversationId && ticket.event.conversationId !== conversationId) continue;
+      this.#tickets.delete(ticketId);
+      this.#stats.media.recalled += 1;
+      clearedTickets += 1;
+      this.#drop(ticket.event, "recalled");
+    }
+    let removedHistory = 0;
+    for (const [key, list] of this.#histories.entries()) {
+      if (conversationId && !key.endsWith("\0group:" + conversationId)) continue;
+      const kept = list.filter((entry) => {
+        if (entry.messageId !== messageId) return true;
+        removedHistory += 1;
+        return false;
+      });
+      if (kept.length !== list.length) this.#histories.set(key, kept);
+    }
+    if (removedHistory > 0 && clearedTickets === 0) {
+      this.#record(input.channel, account, "recall", {
+        reason: "recalled",
+        ...(conversationId ? { kind: "group" as const, peer: "group:" + conversationId } : {}),
+        preview: "撤回清理 " + removedHistory + " 条群历史",
+      });
+    }
+    return { clearedTickets, removedHistory };
+  }
+
+  #status(): HubStatus {
+    const policies = {} as Record<ChannelId, ChannelPolicy>;
+    const accountPolicies: Partial<Record<ChannelId, Record<string, ChannelPolicy>>> = {};
+    const knownAccounts = {} as Record<ChannelId, string[]>;
+    for (const channel of CHANNEL_IDS) {
+      policies[channel] = clonePolicy(this.settings.channels[channel]);
+      const overrides = this.settings.accounts[channel];
+      if (overrides && Object.keys(overrides).length) {
+        const copy: Record<string, ChannelPolicy> = {};
+        for (const [account, policy] of Object.entries(overrides)) copy[account] = clonePolicy(policy);
+        accountPolicies[channel] = copy;
+      }
+      const known = new Set<string>();
+      for (const account of this.#knownAccounts.get(channel) ?? []) known.add(account);
+      for (const account of Object.keys(overrides ?? {})) known.add(account);
+      for (const adapter of this.#adapters.values()) if (adapter.channel === channel) known.add(adapter.account);
+      knownAccounts[channel] = [...known].sort();
+    }
+    const adapters = [...this.#adapters.values()]
+      .sort((a, b) => CHANNEL_IDS.indexOf(a.channel) - CHANNEL_IDS.indexOf(b.channel) || a.adapterId.localeCompare(b.adapterId) || a.account.localeCompare(b.account))
+      .map((item) => ({ ...item }));
+    return {
+      policies,
+      accountPolicies,
+      knownAccounts,
+      media: { ...this.settings.media },
+      adapters,
+      stats: {
+        total: this.#stats.total,
+        dispatched: this.#stats.dispatched,
+        dropped: this.#stats.dropped,
+        byReason: { ...this.#stats.byReason },
+        media: { ...this.#stats.media },
+        tts: { ...this.#stats.tts },
+        reconnects: { ...this.#stats.reconnects },
+        router: this.#router.stats(),
+      },
+      recent: this.#recent.map((item) => ({ ...item })),
+    };
+  }
+
+  async status(): Promise<HubStatus> {
+    return this.#status();
+  }
+}

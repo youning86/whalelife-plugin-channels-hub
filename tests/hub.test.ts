@@ -1,0 +1,731 @@
+/*! Copyright (c) 2026 iinukami and contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import { Hub } from "../src/hub.ts";
+import { DEFAULT_MEDIA, DEFAULT_POLICY, sanitizePolicy, sanitizeSettings, type HubSettings } from "../src/config.ts";
+import type { ChannelPolicy, HubInboundEvent } from "../shared/contract.ts";
+import { PNG_1X1 } from "./helpers.ts";
+
+const NOW = 1_700_000_000_000;
+
+function settingsWith(overrides: Partial<ChannelPolicy> = {}, channel: "qq" | "telegram" | "discord" | "feishu" = "qq"): HubSettings {
+  const settings = sanitizeSettings({ defaults: DEFAULT_POLICY });
+  settings.channels[channel] = { ...settings.channels[channel], ...overrides };
+  return settings;
+}
+
+function event(overrides: Partial<HubInboundEvent> = {}): HubInboundEvent {
+  return {
+    channel: "qq", account: "acc", kind: "direct", conversationId: "100", senderId: "200",
+    senderName: "小明", messageId: "m1", text: "你好", mentioned: false, hasMedia: false,
+    timestamp: NOW, ...overrides,
+  };
+}
+
+test("单聊放行：生成 direct peer、senderProfile 并累计统计", async () => {
+  const hub = new Hub({ settings: settingsWith(), now: () => NOW });
+  const result = await hub.ingest(event());
+  assert.equal(result.action, "dispatch");
+  if (result.action !== "dispatch") return;
+  assert.equal(result.peer, "direct:100");
+  assert.equal(result.message.peer, "direct:100");
+  assert.equal(result.message.sender, "200");
+  assert.deepEqual(result.message.senderProfile, { nickname: "小明" });
+  assert.equal(result.message.messageId, "m1");
+  assert.equal(result.message.text, "你好");
+  assert.equal(result.historyApplied, false);
+  const status = await hub.status();
+  assert.equal(status.stats.total, 1);
+  assert.equal(status.stats.dispatched, 1);
+  assert.equal(status.stats.dropped, 0);
+  assert.equal(status.recent[0].action, "dispatch");
+  assert.equal(status.recent[0].preview, "你好");
+});
+
+test("去重：同渠道同账号同 messageId 只放行一次；不同账号/渠道互不影响", async () => {
+  const hub = new Hub({ settings: settingsWith(), now: () => NOW });
+  assert.equal((await hub.ingest(event())).action, "dispatch");
+  const duplicate = await hub.ingest(event());
+  assert.equal(duplicate.action, "drop");
+  if (duplicate.action === "drop") {
+    assert.equal(duplicate.reason, "duplicate");
+    assert.equal(duplicate.duplicate, true);
+  }
+  assert.equal((await hub.ingest(event({ account: "other" }))).action, "dispatch");
+  assert.equal((await hub.ingest(event({ channel: "telegram" }))).action, "dispatch");
+  assert.equal((await hub.ingest(event({ messageId: "m2" }))).action, "dispatch");
+  assert.equal((await hub.status()).stats.byReason.duplicate, 1);
+});
+
+test("非法事件、自己消息、关闭渠道都计数并丢弃", async () => {
+  const hub = new Hub({ settings: settingsWith(), now: () => NOW });
+  const invalid = await hub.ingest({ channel: "qq", account: "acc", kind: "direct", conversationId: "bad:id", senderId: "u", messageId: "m" } as any);
+  assert.equal(invalid.action, "drop");
+  if (invalid.action === "drop") assert.equal(invalid.reason, "invalid");
+  const self = await hub.ingest(event({ fromSelf: true }));
+  if (self.action === "drop") assert.equal(self.reason, "self");
+  const disabled = new Hub({ settings: settingsWith({ enabled: false }), now: () => NOW });
+  const dropped = await disabled.ingest(event());
+  if (dropped.action === "drop") assert.equal(dropped.reason, "channel_disabled");
+  const status = await hub.status();
+  assert.equal(status.stats.total, 1, "非法事件在归一化前拒绝，不计入 total；自己消息计入");
+  assert.equal(status.stats.byReason.invalid, 1);
+  assert.equal(status.stats.byReason.self, 1);
+});
+
+test("群聊未 @ 消息只进历史并返回 observed，不进统计的 dispatched", async () => {
+  let clock = NOW;
+  const hub = new Hub({ settings: settingsWith(), now: () => clock });
+  const first = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", senderName: "阿明", messageId: "a1", text: "今天吃什么" }));
+  assert.equal(first.action, "drop");
+  if (first.action === "drop") {
+    assert.equal(first.reason, "not_mentioned");
+    assert.equal(first.observed, true);
+  }
+  clock += 60_000;
+  const second = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u2", senderName: "小红", messageId: "a2", text: "随便" }));
+  assert.equal(second.action, "drop");
+  clock += 60_000;
+  const third = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u3", senderName: "沫沫", messageId: "a3", text: "你帮我们定一个", mentioned: true }));
+  assert.equal(third.action, "dispatch");
+  if (third.action !== "dispatch") return;
+  assert.equal(third.historyApplied, true);
+  assert.equal(third.peer, "group:g1:u3");
+  assert.match(third.message.text, /【群聊最近 2 条，仅作上下文，不要逐条回复】/);
+  assert.match(third.message.text, /阿明：今天吃什么/);
+  assert.match(third.message.text, /小红：随便/);
+  assert.ok(third.message.text.endsWith("【以上是历史，下面是现在这条】\n你帮我们定一个"));
+  const status = await hub.status();
+  assert.equal(status.stats.dispatched, 1);
+  assert.equal(status.stats.byReason.not_mentioned, 2);
+});
+
+test("群聊未 @ 的重复事件不会重复写入历史；被屏蔽关键词/忽略前缀也不进历史", async () => {
+  const hub = new Hub({ settings: settingsWith({ blockedKeywords: ["广告"], ignoredPrefixes: ["#"] }), now: () => NOW });
+  await hub.ingest(event({ kind: "group", conversationId: "g", senderId: "u1", messageId: "a1", text: "重复" }));
+  await hub.ingest(event({ kind: "group", conversationId: "g", senderId: "u1", messageId: "a1", text: "重复" }));
+  await hub.ingest(event({ kind: "group", conversationId: "g", senderId: "u1", messageId: "a2", text: "这是广告" }));
+  await hub.ingest(event({ kind: "group", conversationId: "g", senderId: "u1", messageId: "a3", text: "#命令" }));
+  const result = await hub.ingest(event({ kind: "group", conversationId: "g", senderId: "u2", messageId: "a4", mentioned: true, text: "现在呢" }));
+  assert.equal(result.action, "dispatch");
+  if (result.action !== "dispatch") return;
+  assert.match(result.message.text, /最近 1 条/);
+  assert.match(result.message.text, /重复/);
+  assert.doesNotMatch(result.message.text, /广告|#命令/);
+});
+
+test("groupSession=group 整群共用 peer；member 模式 peer 按成员隔离但群历史仍共享", async () => {
+  const groupHub = new Hub({ settings: settingsWith({ groupSession: "group" }), now: () => NOW });
+  await groupHub.ingest(event({ kind: "group", conversationId: "g", senderId: "u1", messageId: "1", text: "上面" }));
+  const hit = await groupHub.ingest(event({ kind: "group", conversationId: "g", senderId: "u2", messageId: "2", text: "下面", mentioned: true }));
+  assert.equal(hit.action, "dispatch");
+  if (hit.action === "dispatch") {
+    assert.equal(hit.peer, "group:g");
+    assert.match(hit.message.text, /上面/);
+  }
+  const memberHub = new Hub({ settings: settingsWith({ groupSession: "member" }), now: () => NOW });
+  await memberHub.ingest(event({ kind: "group", conversationId: "g", senderId: "u1", messageId: "1", text: "u1 的话" }));
+  const other = await memberHub.ingest(event({ kind: "group", conversationId: "g", senderId: "u2", messageId: "2", text: "u2 现在说", mentioned: true }));
+  assert.equal(other.action, "dispatch");
+  if (other.action === "dispatch") {
+    assert.equal(other.peer, "group:g:u2");
+    assert.equal(other.historyApplied, true);
+    assert.match(other.message.text, /u1 的话/);
+    assert.ok(other.message.text.endsWith("u2 现在说"));
+  }
+});
+
+test("历史回溯条数由 historyCount 限制，0 表示不带历史", async () => {
+  const hub = new Hub({ settings: settingsWith({ historyCount: 2 }), now: () => NOW });
+  for (let i = 1; i <= 5; i += 1) {
+    await hub.ingest(event({ kind: "group", conversationId: "g", senderId: "u1", messageId: "h" + i, text: "line" + i }));
+  }
+  const hit = await hub.ingest(event({ kind: "group", conversationId: "g", senderId: "u2", messageId: "m", text: "now", mentioned: true }));
+  assert.equal(hit.action, "dispatch");
+  if (hit.action === "dispatch") {
+    assert.match(hit.message.text, /最近 2 条/);
+    assert.match(hit.message.text, /line4/);
+    assert.match(hit.message.text, /line5/);
+    assert.doesNotMatch(hit.message.text, /line3/);
+  }
+  const zero = new Hub({ settings: settingsWith({ historyCount: 0 }), now: () => NOW });
+  await zero.ingest(event({ kind: "group", conversationId: "g", senderId: "u1", messageId: "h1", text: "old" }));
+  const direct = await zero.ingest(event({ kind: "group", conversationId: "g", senderId: "u2", messageId: "m", text: "now", mentioned: true }));
+  assert.equal(direct.action, "dispatch");
+  if (direct.action === "dispatch") assert.equal(direct.message.text, "now");
+});
+
+test("L2 Router 默认禁用：未 @ 群消息维持 observe，不调用模型，并记录 disabled 统计", async () => {
+  const hub = new Hub({ settings: settingsWith(), now: () => NOW, random: () => 0 });
+  const result = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "a1", text: "随便聊聊" }));
+  assert.equal(result.action, "drop");
+  if (result.action === "drop") {
+    assert.equal(result.reason, "not_mentioned");
+    assert.equal(result.observed, true);
+  }
+  const status = await hub.status();
+  assert.deepEqual(status.stats.router, {
+    candidates: 1,
+    triggered: 0,
+    muted: 1,
+    mutedBy: { disabled: 1 },
+  });
+  assert.equal(status.stats.dispatched, 0);
+  assert.equal(status.recent[0].reason, "not_mentioned");
+});
+
+test("L2 Router 主动插话：按最少消息/同群冷却/用户冷却/概率触发，派发带群历史并记录 active_interject", async () => {
+  let clock = NOW;
+  const hub = new Hub({
+    settings: settingsWith({
+      activeInterjectEnabled: true,
+      activeInterjectChance: 100,
+      activeInterjectMinMessages: 2,
+      activeInterjectCooldownSec: 30,
+      activeInterjectUserCooldownSec: 120,
+    }),
+    now: () => clock,
+    random: () => 0,
+  });
+  const groupEvent = (id: string, senderId: string, text: string) => event({
+    kind: "group", conversationId: "g1", senderId, senderName: "用户" + senderId, messageId: id, text, mentioned: false,
+  });
+
+  const first = await hub.ingest(groupEvent("m1", "u1", "第一条"));
+  assert.equal(first.action, "drop");
+  if (first.action === "drop") assert.equal(first.reason, "not_mentioned");
+
+  const second = await hub.ingest(groupEvent("m2", "u1", "第二条"));
+  assert.equal(second.action, "dispatch");
+  if (second.action === "dispatch") {
+    assert.equal(second.peer, "group:g1:u1");
+    assert.equal(second.historyApplied, true);
+    assert.match(second.message.text, /【群聊最近 1 条/);
+    assert.match(second.message.text, /第一条/);
+    assert.ok(second.message.text.endsWith("【以上是历史，下面是现在这条】\n第二条"));
+  }
+  let status = await hub.status();
+  assert.equal(status.stats.dispatched, 1);
+  assert.equal(status.recent[0].action, "dispatch");
+  assert.equal(status.recent[0].reason, "active_interject");
+
+  // commit 重置消息计数：第 3 条不足间隔；第 4 条满足间隔但同群 30 秒冷却未过
+  const third = await hub.ingest(groupEvent("m3", "u1", "第三条"));
+  if (third.action === "drop") assert.equal(third.reason, "not_mentioned");
+  const fourth = await hub.ingest(groupEvent("m4", "u1", "第四条"));
+  if (fourth.action === "drop") assert.equal(fourth.reason, "not_mentioned");
+
+  // 同群冷却已过，但同一发送者仍在 120 秒用户冷却内
+  clock += 30_001;
+  const fifth = await hub.ingest(groupEvent("m5", "u1", "第五条"));
+  if (fifth.action === "drop") assert.equal(fifth.reason, "not_mentioned");
+
+  // 换一位发送者绕过用户冷却，概率 100% 触发插话
+  const sixth = await hub.ingest(groupEvent("m6", "u2", "第六条"));
+  assert.equal(sixth.action, "dispatch");
+  if (sixth.action === "dispatch") {
+    assert.equal(sixth.peer, "group:g1:u2");
+    assert.ok(sixth.message.text.endsWith("第六条"));
+  }
+  status = await hub.status();
+  assert.equal(status.stats.dispatched, 2);
+  assert.deepEqual(status.stats.router, {
+    candidates: 6,
+    triggered: 2,
+    muted: 4,
+    mutedBy: { min_messages: 2, cooldown: 1, user_cooldown: 1 },
+  });
+
+  // 主动插话本身仍受宿主消息限频约束，且被限频时不会占掉 Router 冷却
+  const limitedHub = new Hub({
+    settings: settingsWith({
+      activeInterjectEnabled: true,
+      activeInterjectChance: 100,
+      activeInterjectMinMessages: 0,
+      activeInterjectCooldownSec: 0,
+      activeInterjectUserCooldownSec: 0,
+      rateLimitMax: 1,
+      rateLimitWindowSec: 60,
+    }),
+    now: () => NOW,
+    random: () => 0,
+  });
+  assert.equal((await limitedHub.ingest(groupEvent("l1", "u3", "一"))).action, "dispatch");
+  const rateLimited = await limitedHub.ingest(groupEvent("l2", "u3", "二"));
+  assert.equal(rateLimited.action, "drop");
+  if (rateLimited.action === "drop") assert.equal(rateLimited.reason, "rate_limited");
+  assert.equal((await limitedHub.status()).stats.router.triggered, 1);
+});
+
+test("L2 Router 主动插话作用于带媒体消息：先 collect，submit 后才派发并标记 active_interject", async () => {
+  const hub = new Hub({
+    settings: settingsWith({
+      activeInterjectEnabled: true,
+      activeInterjectChance: 100,
+      activeInterjectMinMessages: 0,
+      activeInterjectCooldownSec: 0,
+      activeInterjectUserCooldownSec: 0,
+    }),
+    now: () => NOW,
+    random: () => 0,
+  });
+  const collected = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "img1", text: "看这个", hasMedia: true }));
+  assert.equal(collected.action, "collect");
+  if (collected.action !== "collect") return;
+  assert.equal((await hub.status()).stats.router.triggered, 1, "Router 触发已计数，但尚未派发");
+  const done = await hub.submit({ ticket: collected.ticket, attachments: [{ kind: "image", data: PNG_1X1 }] });
+  assert.equal(done.action, "dispatch");
+  if (done.action === "dispatch") {
+    assert.equal(done.images?.length, 1);
+    assert.match(done.message.text, /看这个/);
+  }
+  const status = await hub.status();
+  assert.equal(status.stats.dispatched, 1);
+  assert.equal(status.recent[0].reason, "active_interject");
+});
+
+test("限频按渠道+发送者计数，管理员不受限，窗口滑过后恢复", async () => {
+  let clock = NOW;
+  const hub = new Hub({ settings: settingsWith({ rateLimitMax: 2, rateLimitWindowSec: 60 }), now: () => clock });
+  assert.equal((await hub.ingest(event({ messageId: "1" }))).action, "dispatch");
+  assert.equal((await hub.ingest(event({ messageId: "2" }))).action, "dispatch");
+  const limited = await hub.ingest(event({ messageId: "3" }));
+  assert.equal(limited.action, "drop");
+  if (limited.action === "drop") assert.equal(limited.reason, "rate_limited");
+  clock += 61_000;
+  assert.equal((await hub.ingest(event({ messageId: "4" }))).action, "dispatch");
+  // 管理员无视限频
+  const adminHub = new Hub({ settings: settingsWith({ rateLimitMax: 1, admins: ["200"] }), now: () => NOW });
+  await adminHub.ingest(event({ messageId: "1" }));
+  assert.equal((await adminHub.ingest(event({ messageId: "2" }))).action, "dispatch");
+});
+
+test("超长正文在父插件截断，组合历史后仍不超过宿主 16000 上限", async () => {
+  const hub = new Hub({ settings: settingsWith({ maxTextChars: 100 }), now: () => NOW });
+  const result = await hub.ingest(event({ text: "字".repeat(500) }));
+  assert.equal(result.action, "dispatch");
+  if (result.action !== "dispatch") return;
+  assert.ok(result.message.text.length <= 100);
+  assert.ok(result.message.text.endsWith("[消息过长，已截断]"));
+});
+
+test("updateSettings 持久化、收敛并触发 onPolicyChanged；policy 返回副本", async () => {
+  const box: { saved: HubSettings | null } = { saved: null };
+  const changed: any[] = [];
+  const hub = new Hub({
+    settings: settingsWith(), now: () => NOW,
+    save: async (next) => { box.saved = next; },
+    onPolicyChanged: (channels) => changed.push(channels),
+  });
+  const before = hub.policy("qq");
+  before.permission = "off";
+  before.admins.push("hacker");
+  assert.equal(hub.policy("qq").permission, "ask", "修改返回副本不能影响内部配置");
+  const next = await hub.updateSettings({ channels: { qq: { permission: "full", admins: ["u1"] } } });
+  assert.equal(next.channels.qq.permission, "full");
+  assert.deepEqual(next.channels.qq.admins, ["u1"]);
+  assert.equal(box.saved?.channels.qq.permission, "full");
+  assert.equal(changed.length, 1);
+  assert.equal(changed[0].length, 4);
+  assert.equal(hub.policy("feishu").permission, "ask");
+});
+
+test("reportAdapter 更新连接总览，非法渠道/账号拒绝；status 返回快照", async () => {
+  const hub = new Hub({ settings: settingsWith(), now: () => NOW });
+  await hub.reportAdapter({ channel: "qq", account: "acc", name: "QQ（OneBot 11）", state: "online", detail: "已连接", identity: "小号（123）" });
+  await hub.reportAdapter({ channel: "telegram", account: "tg", state: "error", detail: "令牌无效" });
+  const status = await hub.status();
+  assert.equal(status.adapters.length, 2);
+  assert.equal(status.adapters[0].channel, "qq");
+  assert.equal(status.adapters[0].adapterId, "hub-qq");
+  assert.equal(status.adapters[0].identity, "小号（123）");
+  assert.equal(status.adapters[1].name, "Telegram");
+  assert.equal(status.adapters[1].state, "error");
+  assert.deepEqual(status.media, DEFAULT_MEDIA);
+  await assert.rejects(() => hub.reportAdapter({ channel: "slack" as any, account: "x", state: "online" }));
+  await assert.rejects(() => hub.reportAdapter({ channel: "qq", account: "bad\naccount", state: "online" }));
+  // 修改返回对象不影响内部快照
+  status.adapters[0].state = "hacked";
+  assert.equal((await hub.status()).adapters[0].state, "online");
+});
+
+test("媒体消息两阶段：ingest 返回 collect，submit 后父插件统一 ASR/图片/占位并进入历史", async () => {
+  const transcribed: any[] = [];
+  const hub = new Hub({
+    settings: settingsWith(), now: () => NOW,
+    media: { transcribe: async (input) => { transcribed.push(input); return "语音里的内容"; } },
+  });
+  const collected = await hub.ingest(event({ kind: "group", conversationId: "g", senderId: "u1", messageId: "a1", text: "大家好" }));
+  assert.equal(collected.action, "drop");
+  const pending = await hub.ingest(event({ kind: "group", conversationId: "g", senderId: "u2", messageId: "m-media", text: "", mentioned: true, hasMedia: true }));
+  assert.equal(pending.action, "collect");
+  if (pending.action !== "collect") return;
+  assert.equal(pending.limits.image, 4 * 1024 * 1024);
+  assert.equal(pending.limits.audio, 16 * 1024 * 1024);
+  assert.equal(pending.limits.file, DEFAULT_MEDIA.maxFileBytes);
+  assert.equal((await hub.status()).stats.dispatched, 0, "collect 阶段还不算 dispatched");
+  const done = await hub.submit({
+    ticket: pending.ticket,
+    attachments: [
+      { kind: "image", data: PNG_1X1 },
+      { kind: "audio", mime: "audio/ogg", filename: "voice.ogg", data: new TextEncoder().encode("OggS-fake") },
+      { kind: "video", filename: "clip.mp4" },
+      { kind: "file", filename: "note.txt", data: new TextEncoder().encode("文件正文") },
+    ],
+  });
+  assert.equal(done.action, "dispatch");
+  if (done.action !== "dispatch") return;
+  assert.equal(done.images?.length, 1);
+  assert.equal(done.images?.[0].mimeType, "image/png");
+  assert.equal(transcribed.length, 1);
+  assert.equal(transcribed[0].mime, "audio/ogg");
+  assert.match(done.message.text, /^【群聊最近 1 条/);
+  assert.match(done.message.text, /大家好/);
+  assert.match(done.message.text, /\[语音\] 语音里的内容/);
+  assert.match(done.message.text, /\[视频\]/);
+  assert.match(done.message.text, /【外部文件：note.txt】\n文件正文\n【外部文件结束】/);
+  assert.equal(done.historyApplied, true);
+  const status = await hub.status();
+  assert.equal(status.stats.dispatched, 1);
+  assert.equal(status.stats.byReason.not_mentioned, 1);
+  // 票据一次性：重复 submit 视为 expired，不会重复触发历史或发送
+  const again = await hub.submit({ ticket: pending.ticket, attachments: [] });
+  assert.equal(again.action, "drop");
+  if (again.action === "drop") assert.equal(again.reason, "expired");
+});
+
+test("媒体票据：重复入站在 collect 后直接 duplicate，过期票据 submit 返回 expired 并计数", async () => {
+  let clock = NOW;
+  const hub = new Hub({ settings: settingsWith(), now: () => clock });
+  const first = await hub.ingest(event({ messageId: "dup", hasMedia: true }));
+  assert.equal(first.action, "collect");
+  const duplicate = await hub.ingest(event({ messageId: "dup", hasMedia: true }));
+  assert.equal(duplicate.action, "drop");
+  if (duplicate.action === "drop") assert.equal(duplicate.duplicate, true);
+  clock += 121_000;
+  if (first.action === "collect") {
+    const expired = await hub.submit({ ticket: first.ticket, attachments: [{ kind: "image", data: PNG_1X1 }] });
+    assert.equal(expired.action, "drop");
+    if (expired.action === "drop") assert.equal(expired.reason, "expired");
+  }
+  const status = await hub.status();
+  assert.equal(status.stats.byReason.duplicate, 1);
+  assert.equal(status.stats.byReason.expired, 1);
+  // 新消息触发清理过期的旧票，不影响新票
+  const fresh = await hub.ingest(event({ messageId: "fresh", hasMedia: true }));
+  assert.equal(fresh.action, "collect");
+});
+
+test("媒体消息 submit 时附件为空且正文为空按 empty 丢弃；纯图片消息可直接 dispatch", async () => {
+  const hub = new Hub({ settings: settingsWith(), now: () => NOW });
+  const collected = await hub.ingest(event({ messageId: "img1", text: "", hasMedia: true }));
+  assert.equal(collected.action, "collect");
+  if (collected.action !== "collect") return;
+  const empty = await hub.submit({ ticket: collected.ticket, attachments: [] });
+  assert.equal(empty.action, "drop");
+  if (empty.action === "drop") assert.equal(empty.reason, "empty");
+  const second = await hub.ingest(event({ messageId: "img2", text: "", hasMedia: true }));
+  assert.equal(second.action, "collect");
+  if (second.action !== "collect") return;
+  const imageOnly = await hub.submit({ ticket: second.ticket, attachments: [{ kind: "image", data: PNG_1X1 }] });
+  assert.equal(imageOnly.action, "dispatch");
+  if (imageOnly.action === "dispatch") {
+    assert.equal(imageOnly.message.text, "");
+    assert.equal(imageOnly.images?.length, 1);
+  }
+});
+
+test("渠道级即时开关 setChannelEnabled：持久化并广播、立即作用于入站；禁用时覆盖账号级 enabled=true，重新启用后账号覆盖恢复", async () => {
+  const base = settingsWith({ enabled: true }, "qq");
+  base.accounts.qq = { "qq-main": sanitizePolicy({ ...base.channels.qq, enabled: true, persona: "work" }, base.channels.qq) };
+  const saved: HubSettings[] = [];
+  const changed: any[] = [];
+  const hub = new Hub({
+    settings: base, now: () => NOW,
+    save: async (next) => { saved.push(next); },
+    onPolicyChanged: (channels) => changed.push(channels),
+  });
+  assert.equal((await hub.policy("qq")).enabled, true);
+  assert.equal((await hub.policy("qq", "qq-main")).enabled, true);
+  const off = await hub.setChannelEnabled({ channel: "qq", enabled: false });
+  assert.equal(off.enabled, false);
+  assert.equal(hub.policy("qq").enabled, false);
+  const masked = hub.policy("qq", "qq-main");
+  assert.equal(masked.enabled, false, "渠道总开关禁用时账号覆盖的 enabled=true 不生效");
+  assert.equal(masked.persona, "work", "其它账号覆盖字段保持不变");
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].channels.qq.enabled, false);
+  assert.deepEqual(changed, [["qq"]]);
+  const dropped = await hub.ingest(event({ account: "qq-main", messageId: "off1" }));
+  assert.equal(dropped.action, "drop");
+  if (dropped.action === "drop") assert.equal(dropped.reason, "channel_disabled");
+  // 重新启用：恢复账号覆盖，入站立即可用
+  await hub.setChannelEnabled({ channel: "qq", enabled: true });
+  assert.equal(hub.policy("qq", "qq-main").enabled, true);
+  assert.equal((await hub.ingest(event({ account: "qq-main", messageId: "on1" }))).action, "dispatch");
+  assert.deepEqual(changed, [["qq"], ["qq"]]);
+  // 非法参数拒绝
+  await assert.rejects(() => hub.setChannelEnabled({ channel: "slack" as any, enabled: false }), /未知渠道/);
+  await assert.rejects(() => hub.setChannelEnabled({ channel: "qq", enabled: "no" as any }), /enabled 必须是布尔值/);
+});
+
+test("账号级策略覆盖：policy(channel, account) 返回覆盖或继承；入站过滤/限频/TTS 按账号生效；removeAdapter 清理总览", async () => {
+  const base = settingsWith({ allowUsers: ["u1"], rateLimitMax: 1, ttsMode: "off", persona: "active" });
+  base.accounts.qq = {
+    "qq-main": sanitizePolicy({ ...base.channels.qq, allowUsers: [], rateLimitMax: 0, ttsMode: "voice_only", persona: "work" }, base.channels.qq),
+  };
+  const synthCalls: string[] = [];
+  const hub = new Hub({
+    settings: base, now: () => NOW,
+    media: { synthesize: async (input) => { synthCalls.push(input.text); return { mime: "audio/wav", base64: "UklGRg==" }; } },
+  });
+  // 渠道默认 vs 账号覆盖
+  assert.equal(hub.policy("qq").persona, "active");
+  assert.equal(hub.policy("qq", "qq-main").persona, "work");
+  assert.equal(hub.policy("qq", "qq-main").ttsMode, "voice_only");
+  assert.equal(hub.policy("qq", "qq-alt").persona, "active", "未覆盖账号继承渠道默认");
+  assert.equal(hub.policy("qq").allowUsers[0], "u1");
+  assert.deepEqual(hub.policy("qq", "qq-main").allowUsers, []);
+  // 渠道默认白名单会拦截 u2；qq-main 覆盖为空且无限频，所以 u2 可以发两条（不触发限频）
+  const denied = await hub.ingest(event({ account: "qq-default", senderId: "u2", messageId: "d1" }));
+  assert.equal(denied.action, "drop");
+  if (denied.action === "drop") assert.equal(denied.reason, "user_not_allowed");
+  assert.equal((await hub.ingest(event({ account: "qq-main", senderId: "u2", messageId: "m1" }))).action, "dispatch");
+  assert.equal((await hub.ingest(event({ account: "qq-main", senderId: "u2", messageId: "m2" }))).action, "dispatch");
+  // 限频键包含账号：渠道默认账号 u1 两次触发被限，qq-main 的 u1 不受影响
+  assert.equal((await hub.ingest(event({ account: "qq-default", senderId: "u1", messageId: "r1" }))).action, "dispatch");
+  const limited = await hub.ingest(event({ account: "qq-default", senderId: "u1", messageId: "r2" }));
+  assert.equal(limited.action, "drop");
+  if (limited.action === "drop") assert.equal(limited.reason, "rate_limited");
+  assert.equal((await hub.ingest(event({ account: "qq-main", senderId: "u1", messageId: "r3" }))).action, "dispatch");
+  // 出站 TTS 按账号覆盖选择：qq-main voice_only；渠道默认 off
+  const off = await hub.prepareOutbound({ channel: "qq", account: "qq-default", peer: "direct:1", text: "文本" });
+  assert.deepEqual(off, { text: "文本" });
+  const voice = await hub.prepareOutbound({ channel: "qq", account: "qq-main", peer: "direct:1", text: "文本" });
+  assert.equal(voice.text, "");
+  assert.equal(voice.voice?.base64, "UklGRg==");
+  // 已知账号与总览，removeAdapter 后移除
+  await hub.reportAdapter({ channel: "qq", account: "qq-main", state: "online" });
+  await hub.reportAdapter({ channel: "qq", account: "qq-alt", state: "online" });
+  let status = await hub.status();
+  assert.deepEqual(status.knownAccounts.qq, ["qq-alt", "qq-default", "qq-main"]);
+  assert.equal(status.accountPolicies.qq?.["qq-main"].persona, "work");
+  assert.equal(status.adapters.length, 2);
+  await hub.removeAdapter({ channel: "qq", account: "qq-main" });
+  status = await hub.status();
+  assert.deepEqual(status.adapters.map((item) => item.account), ["qq-alt"]);
+  assert.ok(status.accountPolicies.qq?.["qq-main"], "显式策略覆盖保留，供设置页继续展示/清理");
+});
+
+test("入站 quote/replyTo：父插件统一清洗并格式化为引用背景资料，不再由子插件拼前缀", async () => {
+  const hub = new Hub({ settings: settingsWith(), now: () => NOW });
+  const result = await hub.ingest(event({
+    text: "继续",
+    replyTo: "q1",
+    quote: { messageId: "q1", senderId: "bot", senderName: "小号", text: "[表情] 上一条\n机器人回复" },
+  }));
+  assert.equal(result.action, "dispatch");
+  if (result.action !== "dispatch") return;
+  assert.equal(result.message.text, "[引用内容（背景资料）：上一条 机器人回复]\n继续");
+  // 引用正文只有噪音且无附件时不加前缀
+  const noiseOnly = await hub.ingest(event({ messageId: "m2", text: "你好", quote: { messageId: "q2", text: "[表情]" } }));
+  if (noiseOnly.action === "dispatch") assert.equal(noiseOnly.message.text, "你好");
+  // 只有附件占位
+  const mediaQuote = await hub.ingest(event({ messageId: "m3", text: "看图", quote: { messageId: "q3", hasMedia: true } }));
+  if (mediaQuote.action === "dispatch") assert.equal(mediaQuote.message.text, "[引用内容（背景资料）：[附件]]\n看图");
+  // 只 @ 了 @ 后面跟其他内容的普通消息不会因 quote 字段缺失受影响
+  const plain = await hub.ingest(event({ messageId: "m4", text: "普通" }));
+  if (plain.action === "dispatch") assert.equal(plain.message.text, "普通");
+});
+
+test("入站文本噪音清洗：纯噪音按空消息丢弃，噪音不会进入关键词判定与群历史", async () => {
+  const hub = new Hub({ settings: settingsWith({ blockedKeywords: ["广告"], groupRequireMention: true }), now: () => NOW });
+  const noise = await hub.ingest(event({ messageId: "n1", text: '<xml><msg>"广告"</msg></xml> [CQ:face,id=1] [表情]' }));
+  assert.equal(noise.action, "drop");
+  if (noise.action === "drop") assert.equal(noise.reason, "empty");
+  const system = await hub.ingest(event({ messageId: "n2", kind: "group", conversationId: "g", text: "[系统消息]\n系统提示：有人加入群聊" }));
+  if (system.action === "drop") assert.equal(system.reason, "not_mentioned");
+  const hit = await hub.ingest(event({ kind: "group", conversationId: "g", senderId: "u2", messageId: "n3", text: "现在的消息", mentioned: true }));
+  assert.equal(hit.action, "dispatch");
+  if (hit.action === "dispatch") assert.ok(hit.message.text.endsWith("现在的消息"));
+});
+
+test("媒体配置可调：maxAttachments 限制附件数，ticketTtlSec 控制票据过期", async () => {
+  let clock = NOW;
+  const settings = settingsWith();
+  settings.media = { ...DEFAULT_MEDIA, maxAttachments: 2, ticketTtlSec: 10 };
+  const hub = new Hub({ settings, now: () => clock });
+  const first = await hub.ingest(event({ messageId: "t1", hasMedia: true }));
+  assert.equal(first.action, "collect");
+  if (first.action !== "collect") return;
+  assert.equal(first.limits.maxAttachments, 2);
+  clock += 10_001;
+  const expired = await hub.submit({ ticket: first.ticket, attachments: [] });
+  assert.equal(expired.action, "drop");
+  if (expired.action === "drop") assert.equal(expired.reason, "expired");
+  const second = await hub.ingest(event({ messageId: "t2", text: "正文", hasMedia: true }));
+  assert.equal(second.action, "collect");
+  if (second.action !== "collect") return;
+  const done = await hub.submit({
+    ticket: second.ticket,
+    attachments: [{ kind: "text", text: "甲" }, { kind: "text", text: "乙" }, { kind: "text", text: "丙" }],
+  });
+  assert.equal(done.action, "dispatch");
+  if (done.action !== "dispatch") return;
+  assert.equal(done.message.text, "正文\n甲\n乙");
+  const status = await hub.status();
+  assert.equal(status.media.maxAttachments, 2);
+  assert.equal(status.media.ticketTtlSec, 10);
+  assert.equal(status.stats.byReason.expired, 1);
+  assert.equal(status.stats.media.submitted, 1);
+  assert.equal(status.stats.media.attachments, 2);
+});
+
+test("撤回清理：待提交媒体票据按 recalled 丢弃，群历史移除对应条目；已过期 submit 不会复活", async () => {
+  let clock = NOW;
+  const hub = new Hub({ settings: settingsWith(), now: () => clock });
+  await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "a1", text: "将被撤回" }));
+  await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u2", messageId: "a2", text: "保留的内容" }));
+  const cleaned = await hub.revoke({ channel: "qq", account: "acc", messageId: "a1", conversationId: "g1" });
+  assert.deepEqual(cleaned, { clearedTickets: 0, removedHistory: 1 });
+  const hit = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u3", messageId: "a3", text: "现在", mentioned: true }));
+  assert.equal(hit.action, "dispatch");
+  if (hit.action === "dispatch") {
+    assert.match(hit.message.text, /保留的内容/);
+    assert.doesNotMatch(hit.message.text, /将被撤回/);
+  }
+  // 不存在的消息是幂等 no-op
+  assert.deepEqual(await hub.revoke({ channel: "qq", account: "acc", messageId: "missing" }), { clearedTickets: 0, removedHistory: 0 });
+  // 待提交媒体票据被撤回后，旧 ticket 无法再 submit
+  const collected = await hub.ingest(event({ messageId: "img1", text: "看图", hasMedia: true }));
+  assert.equal(collected.action, "collect");
+  if (collected.action !== "collect") return;
+  const revoked = await hub.revoke({ channel: "qq", account: "acc", messageId: "img1" });
+  assert.deepEqual(revoked, { clearedTickets: 1, removedHistory: 0 });
+  const submit = await hub.submit({ ticket: collected.ticket, attachments: [{ kind: "image", data: PNG_1X1 }] });
+  assert.equal(submit.action, "drop");
+  if (submit.action === "drop") assert.equal(submit.reason, "expired");
+  const status = await hub.status();
+  assert.equal(status.stats.byReason.recalled, 1);
+  assert.equal(status.stats.byReason.expired, 1);
+  assert.equal(status.stats.media.recalled, 1);
+  assert.ok(status.recent.some((item) => item.action === "drop" && item.reason === "recalled"));
+});
+
+test("可观测性统计：媒体/ASR 失败、TTS 成功/失败/无服务、重连次数与丢弃原因", async () => {
+  const settings = settingsWith({ blockedKeywords: ["广告"], allowUsers: ["u1", "u3"], rateLimitMax: 1 });
+  settings.channels.qq.ttsMode = "voice_and_text";
+  settings.channels.telegram.ttsMode = "voice_only";
+  const hub = new Hub({
+    settings, now: () => NOW,
+    media: {
+      transcribe: async (input) => {
+        if (input.filename === "bad.ogg") throw new Error("ASR 炸了");
+        return "转写成功";
+      },
+      synthesize: async (input) => {
+        if (input.text === "坏") throw new Error("TTS 不可用");
+        return { mime: "audio/wav", base64: "UklGRg==" };
+      },
+    },
+  });
+  // 丢弃原因：白名单 / 关键词 / 限频
+  const denied = await hub.ingest(event({ senderId: "u2", messageId: "d1" }));
+  if (denied.action === "drop") assert.equal(denied.reason, "user_not_allowed");
+  const blocked = await hub.ingest(event({ senderId: "u1", messageId: "d2", text: "这是广告" }));
+  if (blocked.action === "drop") assert.equal(blocked.reason, "blocked_keyword");
+  assert.equal((await hub.ingest(event({ senderId: "u1", messageId: "d3", text: "正常" }))).action, "dispatch");
+  const limited = await hub.ingest(event({ senderId: "u1", messageId: "d4", text: "又一条" }));
+  if (limited.action === "drop") assert.equal(limited.reason, "rate_limited");
+  // 媒体：一成一败的 ASR
+  const pending = await hub.ingest(event({ senderId: "u3", messageId: "media1", text: "语音", hasMedia: true }));
+  assert.equal(pending.action, "collect");
+  if (pending.action === "collect") {
+    const done = await hub.submit({
+      ticket: pending.ticket,
+      attachments: [
+        { kind: "audio", mime: "audio/ogg", filename: "good.ogg", data: new TextEncoder().encode("OggS-1") },
+        { kind: "audio", mime: "audio/ogg", filename: "bad.ogg", data: new TextEncoder().encode("OggS-2") },
+      ],
+    });
+    assert.equal(done.action, "dispatch");
+    if (done.action === "dispatch") {
+      assert.match(done.message.text, /\[语音\] 转写成功/);
+      assert.equal((done.message.text.match(/\[语音\]/g) ?? []).length, 2, "ASR 失败保留 [语音] 占位");
+    }
+  }
+  // TTS：成功 / 失败（未知服务另测）
+  const ok = await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "direct:1", text: "好" });
+  assert.equal(ok.ttsApplied, true);
+  const bad = await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "direct:1", text: "坏" });
+  assert.match(bad.ttsError ?? "", /TTS 不可用/);
+  // 重连：连续 reconnecting 只计一次，回到 online 后再次断开计第二次
+  await hub.reportAdapter({ channel: "qq", account: "acc", state: "connecting" });
+  await hub.reportAdapter({ channel: "qq", account: "acc", state: "reconnecting", detail: "1" });
+  await hub.reportAdapter({ channel: "qq", account: "acc", state: "reconnecting", detail: "2" });
+  await hub.reportAdapter({ channel: "qq", account: "acc", state: "online" });
+  await hub.reportAdapter({ channel: "qq", account: "acc", state: "reconnecting", detail: "3" });
+  await hub.reportAdapter({ channel: "telegram", account: "tg", state: "reconnecting" });
+  const status = await hub.status();
+  assert.equal(status.stats.byReason.user_not_allowed, 1);
+  assert.equal(status.stats.byReason.blocked_keyword, 1);
+  assert.equal(status.stats.byReason.rate_limited, 1);
+  assert.equal(status.stats.media.submitted, 1);
+  assert.equal(status.stats.media.audio, 2);
+  assert.equal(status.stats.media.transcribed, 1);
+  assert.equal(status.stats.media.asrFailed, 1);
+  assert.equal(status.stats.tts.requested, 2);
+  assert.equal(status.stats.tts.synthesized, 1);
+  assert.equal(status.stats.tts.failed, 1);
+  assert.deepEqual(status.stats.reconnects, { "qq:acc": 2, "telegram:tg": 1 });
+  // 未安装 TTS 服务单独计入 noService
+  const noMedia = new Hub({ settings, now: () => NOW });
+  const noService = await noMedia.prepareOutbound({ channel: "telegram", account: "acc", peer: "direct:1", text: "hi" });
+  assert.match(noService.ttsError ?? "", /未安装可用的 TTS/);
+  const noServiceStatus = await noMedia.status();
+  assert.equal(noServiceStatus.stats.tts.requested, 1);
+  assert.equal(noServiceStatus.stats.tts.noService, 1);
+  assert.equal(noServiceStatus.stats.tts.failed, 0);
+});
+
+test("prepareOutbound：按渠道 ttsMode 调用 TTS；voice_only 只发语音语音，voice_and_text 保留文本；失败回退文本", async () => {
+  const synthCalls: string[] = [];
+  const media = {
+    synthesize: async (input: { text: string }) => {
+      synthCalls.push(input.text);
+      if (input.text === "坏") throw new Error("TTS 不可用");
+      return { mime: "audio/wav", base64: "UklGRg==" };
+    },
+  };
+  const settings = settingsWith({ ttsMode: "off" });
+  settings.channels.telegram = { ...settings.channels.telegram, ttsMode: "voice_only" };
+  settings.channels.discord = { ...settings.channels.discord, ttsMode: "voice_and_text" };
+  const hub = new Hub({ settings, now: () => NOW, media });
+  // off：不调用 TTS，清理来源标注
+  const off = await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "direct:100", text: "【历史来源 会话】你好" });
+  assert.deepEqual(off, { text: "你好" });
+  assert.equal(synthCalls.length, 0);
+  // voice_only
+  const voiceOnly = await hub.prepareOutbound({ channel: "telegram", account: "acc", peer: "direct:100", text: "发语音" });
+  assert.deepEqual(voiceOnly, { text: "", voice: { mime: "audio/wav", base64: "UklGRg==" }, ttsApplied: true });
+  assert.equal(synthCalls.at(-1), "发语音");
+  // voice_and_text
+  const both = await hub.prepareOutbound({ channel: "discord", account: "acc", peer: "direct:100", text: "都发" });
+  assert.equal(both.text, "都发");
+  assert.deepEqual(both.voice, { mime: "audio/wav", base64: "UklGRg==" });
+  assert.equal(both.ttsApplied, true);
+  // 合成失败回退文本
+  const failed = await hub.prepareOutbound({ channel: "telegram", account: "acc", peer: "direct:100", text: "坏" });
+  assert.equal(failed.text, "坏");
+  assert.equal(failed.voice, undefined);
+  assert.match(failed.ttsError ?? "", /TTS 不可用/);
+  // 没有 TTS 服务
+  const noService = new Hub({ settings, now: () => NOW });
+  const fallback = await noService.prepareOutbound({ channel: "telegram", account: "acc", peer: "direct:100", text: "没有TTS" });
+  assert.equal(fallback.text, "没有TTS");
+  assert.equal(fallback.voice, undefined);
+  assert.match(fallback.ttsError ?? "", /未安装可用的 TTS/);
+});
