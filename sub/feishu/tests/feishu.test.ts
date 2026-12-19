@@ -249,6 +249,7 @@ test("FeishuClient 长连接：显式连接地址、Bot 身份、Hello 后定时
   assert.equal(event.senderId, "ou_1");
   assert.equal(event.messageId, "om_1");
   assert.equal(event.mentioned, true);
+  assert.equal(event.atMentioned, true);
   assert.equal(event.text, "看");
   assert.equal(event.hasMedia, false);
   assert.equal(event.timestamp, 1_700_000_000_000);
@@ -385,6 +386,7 @@ test("飞书群触发增强：parent_id 引用 Bot 视作 @、开头称呼机器
   await h.client.handleEvent(sqlEvent({ message: { message_id: "om_reply", parent_id: "om_quoted", content: JSON.stringify({ text: "继续" }), mentions: [] } }));
   const reply = h.delivered[0].event;
   assert.equal(reply.mentioned, true, "引用 Bot 消息视作 @");
+  assert.equal(reply.atMentioned, false, "引用 Bot 消息不算明确 @，不固定引用");
   assert.equal(reply.replyTo, "om_quoted");
   assert.equal(reply.quote.messageId, "om_quoted");
   assert.equal(reply.quote.senderId, "bot1");
@@ -405,6 +407,7 @@ test("飞书群触发增强：parent_id 引用 Bot 视作 @、开头称呼机器
   // 开头称呼机器人名
   await h.client.handleEvent(sqlEvent({ message: { message_id: "om_name", content: JSON.stringify({ text: "小助手 你好" }), mentions: [] } }));
   assert.equal(h.delivered[3].event.mentioned, true);
+  assert.equal(h.delivered[3].event.atMentioned, false, "开头称呼机器人名不算明确 @");
   await h.client.handleEvent(sqlEvent({ message: { message_id: "om_name2", content: JSON.stringify({ text: "小助手2 你好" }), mentions: [] } }));
   assert.equal(h.delivered[4].event.mentioned, false);
   // 撤回事件：清理父插件票据/历史

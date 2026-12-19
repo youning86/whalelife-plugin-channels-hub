@@ -493,6 +493,7 @@ export class QQOfficialClient {
     let senderName = "";
     let scene: QQScene;
     let mentioned = false;
+    let atMentioned = false;
     let text = "";
     let isGroupAtEvent = false;
 
@@ -516,6 +517,7 @@ export class QQOfficialClient {
       kind = "group";
       scene = "guild";
       mentioned = true;
+      atMentioned = true;
     } else if (type === "DIRECT_MESSAGE_CREATE") {
       conversationId = String(data.guild_id ?? data.guildId ?? data.channel_id ?? "");
       senderId = String(author.id ?? "");
@@ -532,13 +534,12 @@ export class QQOfficialClient {
     const extracted = extractQQOfficialText(data.content, this.botId, data.mentions);
     text = extracted.text;
     if (kind === "group") {
-      if (isGroupAtEvent) mentioned = true;
-      else if (extracted.mentioned) mentioned = true;
-      else if (isBotCalled(text, [this.botUsername])) mentioned = true;
-    } else if (scene === "guild_dm") {
-      mentioned = false;
+      // 只有明确的 @ 事件/@ 标记才算 atMentioned；开头称呼机器人只算触发，不固定引用。
+      if (isGroupAtEvent || extracted.mentioned) atMentioned = true;
+      mentioned = atMentioned || isBotCalled(text, [this.botUsername]);
     } else {
       mentioned = false;
+      atMentioned = false;
     }
 
     let replyTo = "";
@@ -572,6 +573,7 @@ export class QQOfficialClient {
       messageId,
       text,
       mentioned,
+      atMentioned,
       hasMedia,
       ...(quote ? { quote } : {}),
       ...(replyTo ? { replyTo } : {}),

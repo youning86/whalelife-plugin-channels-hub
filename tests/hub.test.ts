@@ -1129,6 +1129,71 @@ test("channels_hub_send_image 工具：本地路径/omni 工作区相对路径/U
   }
 });
 
+test("群聊默认引用策略：仅明确 @ 触发的消息固定引用；回复/称呼机器人触发默认 quote=false，且用后即消", async () => {
+  const hub = new Hub({ settings: settingsWith(), now: () => NOW });
+  // 1) 群聊明确 @ 机器人触发：不产生禁引用标记，子插件默认保留 replyTo（引用原消息）
+  const atResult = await hub.ingest(event({ kind: "group", conversationId: "g1", messageId: "m-at", text: "在吗", mentioned: true, atMentioned: true }));
+  assert.equal(atResult.action, "dispatch");
+  const atPlan = await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "group:g1:200", text: "@触发回复" });
+  assert.equal(atPlan.quote, undefined, "群聊 @ 触发默认保留引用（不返回 quote=false）");
+
+  // 2) 群聊回复机器人消息/开头称呼机器人：mentioned=true 但 atMentioned=false → 默认直发不引用
+  const namedResult = await hub.ingest(event({ kind: "group", conversationId: "g1", messageId: "m-name", text: "小号 在吗", mentioned: true, atMentioned: false }));
+  assert.equal(namedResult.action, "dispatch");
+  const namedPlan = await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "group:g1:200", text: "称呼触发回复" });
+  assert.equal(namedPlan.quote, false, "群聊非 @ 触发默认直发不引用");
+  const afterNamed = await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "group:g1:200", text: "后续普通回复" });
+  assert.equal(afterNamed.quote, undefined, "禁引用标记用后即消，不污染后续 @ 触发回复");
+
+  // 3) 群聊未开启「只理会 @」时的普通全量消息：mentioned/atMentioned 均为 false → 默认直发不引用
+  const allHub = new Hub({ settings: settingsWith({ groupRequireMention: false }), now: () => NOW });
+  const fullResult = await allHub.ingest(event({ kind: "group", conversationId: "g2", messageId: "m-full", text: "群里闲聊", mentioned: false, atMentioned: false }));
+  assert.equal(fullResult.action, "dispatch");
+  const fullPlan = await allHub.prepareOutbound({ channel: "qq", account: "acc", peer: "group:g2:200", text: "全量消息回复" });
+  assert.equal(fullPlan.quote, false, "未 @ 的全量群消息触发回复默认不引用");
+
+  // 4) 旧子插件未提供 atMentioned 但 mentioned=true：兼容按 @ 触发处理，不强制去引用
+  const legacyHub = new Hub({ settings: settingsWith(), now: () => NOW });
+  const legacyResult = await legacyHub.ingest(event({ kind: "group", conversationId: "g3", messageId: "m-legacy", text: "旧事件", mentioned: true }));
+  assert.equal(legacyResult.action, "dispatch");
+  const legacyPlan = await legacyHub.prepareOutbound({ channel: "qq", account: "acc", peer: "group:g3:200", text: "旧事件回复" });
+  assert.equal(legacyPlan.quote, undefined, "缺省 atMentioned 时 mentioned=true 兼容按 @ 触发");
+
+  // 5) 私聊默认不变：prepareOutbound 不返回 quote=false，由 outgoingMessageFor 去掉 replyTo
+  await hub.ingest(event({ kind: "direct", conversationId: "100", messageId: "d1", text: "私聊", mentioned: false }));
+  const directPlan = await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "direct:100", text: "私聊回复" });
+  assert.equal(directPlan.quote, undefined);
+});
+
+test("群聊非 @ 触发默认 quote=false，但 Agent 显式调用 channels_hub_quote_reply 后保留引用（quote=true 优先）", async () => {
+  const hub = new Hub({ settings: settingsWith(), now: () => NOW });
+  const env = fakeContext();
+  registerTools(env.ctx, hub);
+  const tool = env.tools.find((item) => item.name === "channels_hub_quote_reply");
+  assert.ok(tool);
+  const session = { id: "s-group-quote", channel: "hub-qq", account: "acc", peer: "group:g1:200" };
+  const base = { channel: "qq" as const, account: "acc", peer: "group:g1:200", sessionId: "s-group-quote" };
+
+  const named = await hub.ingest(event({ kind: "group", conversationId: "g1", messageId: "m-gq", text: "小号 在吗", mentioned: true, atMentioned: false }));
+  assert.equal(named.action, "dispatch");
+  const explicit = await tool.run({}, session);
+  assert.equal(explicit.quote, true);
+  const plan = await hub.prepareOutbound({ ...base, text: "显式引用某条消息" });
+  assert.deepEqual(plan, { text: "显式引用某条消息", quote: true }, "Agent 显式引用优先于非 @ 触发的默认不引用");
+  const next = await hub.prepareOutbound({ ...base, text: "下一条恢复默认" });
+  assert.equal(next.quote, undefined, "显式引用与默认禁引用标记都被消费，不残留");
+
+  // 非 @ 触发带媒体的消息（submit 路径）同样默认 quote=false
+  const media = await hub.ingest(event({ kind: "group", conversationId: "g1", messageId: "m-gm", text: "看附件", mentioned: true, atMentioned: false, hasMedia: true }));
+  assert.equal(media.action, "collect");
+  if (media.action === "collect") {
+    const submitted = await hub.submit({ ticket: media.ticket, attachments: [{ kind: "image", data: PNG_1X1, mime: "image/png", filename: "a.png" }] });
+    assert.equal(submitted.action, "dispatch");
+    const mediaPlan = await hub.prepareOutbound({ ...base, text: "媒体回复" });
+    assert.equal(mediaPlan.quote, false, "带媒体票据路径也要保留非 @ 触发不引用标记");
+  }
+});
+
 test("channels_hub_quote_reply 工具：Agent 显式请求私聊引用回复只生效一次，默认不返回 quote", async () => {
   const hub = new Hub({ settings: settingsWith(), now: () => NOW });
   const env = fakeContext();

@@ -173,8 +173,8 @@ export type HubOutboundPlan = {
   /** 转图片失败时的原因（已回退为普通文本/TTS 流程）。 */
   imageError?: string;
   /**
-   * 引用回复控制：true = Agent 显式要求引用原消息（私聊也保留 replyTo）；
-   * false = 明确不引用（群聊主动插话默认直发）；undefined = 默认（私聊不引用，群聊保留原引用行为）。
+   * 引用回复控制：true = Agent 显式要求引用原消息（任何触发方式都保留 replyTo）；
+   * false = 明确不引用（群聊非 @ 触发与主动插话默认直发）；undefined = 默认（私聊不引用；群聊仅 @ 触发保留原引用）。
    */
   quote?: boolean;
 };
@@ -214,6 +214,12 @@ export type HubInboundEvent = {
   text: string;
   /** 群聊里这条消息是否明确 @ 了机器人、回复/引用了机器人消息，或开头称呼机器人名称；单聊忽略。 */
   mentioned?: boolean;
+  /**
+   * 群聊里这条消息是否因明确 @ 机器人而触发（平台 @ 实体/标记/手打 @机器人名）；
+   * 不同于回复机器人消息或开头称呼触发。父插件只对群聊 @ 触发的消息默认固定引用原消息；
+   * 缺省且 mentioned=true 时按 @ 触发兼容处理。
+   */
+  atMentioned?: boolean;
   fromSelf?: boolean;
   /** 平台消息带图片/文件等媒体但尚未下载，用于空消息判断与后续取图。 */
   hasMedia?: boolean;

@@ -15,7 +15,7 @@ import type { ChannelChild } from "../../../shared/child-runtime.ts";
 import type { HostOutgoingMessage } from "../../../shared/context.ts";
 import type { HubAttachment, HubMediaLimits, HubOutboundPlan } from "../../../shared/contract.ts";
 import { fetchBinary, guessMime, type FetchLike } from "../../../shared/media.ts";
-import { isBotCalled, parsePeer, splitText, stripSourceLabels, truncateText } from "../../../shared/text.ts";
+import { parsePeer, splitText, stripSourceLabels, truncateText } from "../../../shared/text.ts";
 import { configured, type Settings } from "./config.ts";
 
 const MESSAGE_MAX_CHARS = 3500;
@@ -456,7 +456,8 @@ export class DingTalkClient {
     const parsed = parseDingTalkMessage(raw);
     if (!parsed) return;
     const text = parsed.text;
-    const mentioned = parsed.kind === "group" ? (parsed.mentioned || isBotCalled(text, [])) : false;
+    const atMentioned = parsed.kind === "group" ? parsed.mentioned : false;
+    const mentioned = atMentioned;
     await this.#child.deliver({
       kind: parsed.kind,
       conversationId: parsed.conversationId,
@@ -465,6 +466,7 @@ export class DingTalkClient {
       messageId: parsed.messageId,
       text,
       mentioned,
+      atMentioned,
       hasMedia: parsed.hasMedia,
       timestamp: parsed.timestamp > 0 ? parsed.timestamp : this.#now(),
     }, {

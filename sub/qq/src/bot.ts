@@ -316,7 +316,8 @@ export class QQClient {
     const incoming = normalizeEvent(raw, { selfId: ownId || undefined, reportSelf: false, now: this.#now });
     if (!incoming) return;
     if (incoming.eventId === undefined || incoming.eventId === "") return;
-    let mentioned = incoming.kind === "group" && Boolean(ownId) && incoming.atQq.includes(ownId);
+    const atMentioned = incoming.kind === "group" && Boolean(ownId) && incoming.atQq.includes(ownId);
+    let mentioned = atMentioned;
     const conversationId = incoming.kind === "group" ? incoming.groupId : incoming.userId;
     let replyTo = incoming.replyId;
     let quote: HubQuote | undefined;
@@ -352,6 +353,7 @@ export class QQClient {
       messageId: incoming.eventId,
       text: incoming.text,
       mentioned,
+      atMentioned,
       fromSelf: Boolean(ownId) && incoming.userId === ownId,
       hasMedia,
       ...(quote ? { quote } : {}),

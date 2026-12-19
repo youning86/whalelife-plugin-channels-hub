@@ -480,12 +480,17 @@ export class KookClient {
     };
     let text = "";
     let mentioned = false;
+    let atMentioned = false;
 
-    const assessMention = (markup: string, plain: string): boolean => {
+    const isExplicitAt = (markup: string): boolean => {
       if (kind !== "group") return false;
       if (this.botId && mentionIds.includes(this.botId)) return true;
       if (markup && this.botId && markup.includes("(met)" + this.botId + "(met)")) return true;
-      return isBotCalled(plain || markup, [this.botUsername, this.botNickname]);
+      return false;
+    };
+    const assessMention = (markup: string, plain: string): boolean => {
+      if (kind !== "group") return false;
+      return isExplicitAt(markup) || isBotCalled(plain || markup, [this.botUsername, this.botNickname]);
     };
     const stripLeadingMention = (value: string): string => {
       let out = value.trim();
@@ -504,12 +509,14 @@ export class KookClient {
     switch (rawType) {
       case 1:
         text = contentText.trim();
+        atMentioned = isExplicitAt("");
         mentioned = assessMention("", text);
         text = stripLeadingMention(text);
         break;
       case 9: {
         const km = extra.kmarkdown && typeof extra.kmarkdown === "object" ? extra.kmarkdown : null;
         const rendered = km && typeof km.raw_content === "string" && km.raw_content ? km.raw_content : contentText;
+        atMentioned = isExplicitAt(contentText);
         mentioned = assessMention(contentText, rendered);
         text = stripLeadingMention(rendered);
         break;
@@ -518,6 +525,7 @@ export class KookClient {
         const parsed = parseKookCard(rawContent, extra);
         for (const item of parsed.media) addMedia(item);
         text = parsed.text.trim();
+        atMentioned = isExplicitAt("");
         mentioned = assessMention("", text);
         break;
       }
@@ -571,6 +579,7 @@ export class KookClient {
       messageId,
       text,
       mentioned,
+      atMentioned,
       hasMedia: media.length > 0,
       ...(quote ? { quote } : {}),
       ...(replyTo ? { replyTo } : {}),

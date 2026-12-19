@@ -575,7 +575,8 @@ export class FeishuClient {
     const hasMedia = parsed.media.length > 0;
     let text = parsed.text;
     if (!text && !hasMedia && message.message_type === "image") text = "[图片]";
-    let mentioned = kind === "group" ? parsed.mentioned : false;
+    const atMentioned = kind === "group" ? parsed.mentioned : false;
+    let mentioned = atMentioned;
     if (kind === "group" && !mentioned && isBotCalled(parsed.text, [this.botName])) mentioned = true;
     const rootId = typeof message.root_id === "string" && message.root_id && message.root_id !== messageId ? message.root_id : "";
     const replyToRaw = typeof message.parent_id === "string" && message.parent_id ? message.parent_id : rootId;
@@ -605,6 +606,7 @@ export class FeishuClient {
       messageId,
       text,
       mentioned,
+      atMentioned,
       hasMedia,
       ...(quote ? { quote } : {}),
       ...(replyTo ? { replyTo } : {}),

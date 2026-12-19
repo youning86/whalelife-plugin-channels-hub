@@ -168,6 +168,7 @@ test("Discord Gateway：Hello → Identify → 心跳 → READY → MESSAGE_CREA
   assert.equal(event.senderName, "Alice");
   assert.equal(event.messageId, "m1");
   assert.equal(event.mentioned, true);
+  assert.equal(event.atMentioned, true);
   assert.equal(event.text, "看这张");
   assert.equal(event.hasMedia, true);
   assert.equal(event.timestamp, Date.parse("2026-01-01T00:00:00.000Z"));
@@ -362,6 +363,7 @@ test("Discord 入站：私信、忽略机器人、引用机器人视作 @、引�
   const reply = h.delivered[1].event;
   assert.equal(reply.kind, "group");
   assert.equal(reply.mentioned, true, "回复机器人消息视作 @");
+  assert.equal(reply.atMentioned, false, "回复机器人消息不算明确 @，不固定引用");
   assert.equal(reply.text, "继续", "引用摘要不再拼进正文，改由父插件统一格式化");
   assert.equal(reply.replyTo, "q1");
   assert.equal(reply.quote.senderId, "999");
@@ -391,6 +393,7 @@ test("Discord 群触发增强：开头称呼 Bot 名、MESSAGE_DELETE/批量撤�
   });
   await waitFor(() => h.delivered.length === 2);
   assert.equal(h.delivered[0].event.mentioned, true);
+  assert.equal(h.delivered[0].event.atMentioned, false, "开头称呼 Bot 名不算明确 @");
   assert.equal(h.delivered[1].event.mentioned, false);
   // 发给 Bot 的消息不因名字只是前缀而误判；普通私信始终 mentioned=false
   socket.server({

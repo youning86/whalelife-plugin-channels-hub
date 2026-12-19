@@ -241,6 +241,7 @@ test("钉钉 Stream 网关：open 换 endpoint+ticket → 在线 → CALLBACK �
   assert.equal(group.messageId, "msg-1");
   assert.equal(group.text, "你好钉钉");
   assert.equal(group.mentioned, true);
+  assert.equal(group.atMentioned, true);
   assert.equal(group.hasMedia, false);
 
   // 图片回调：只在 collect 阶段调用 messageFiles/download 并下载字节
@@ -263,6 +264,7 @@ test("钉钉 Stream 网关：open 换 endpoint+ticket → 在线 → CALLBACK �
   assert.equal(h.delivered[2].event.kind, "direct");
   assert.equal(h.delivered[2].event.conversationId, "STAFF9");
   assert.equal(h.delivered[2].event.mentioned, false);
+  assert.equal(h.delivered[2].event.atMentioned, false);
 
   // EVENT 回调也需要 ACK，且不回显机器人密钥
   socket.server({ type: "EVENT", headers: { messageId: "evt-1", topic: "user_add_org" }, data: JSON.stringify({ userId: ["u1"] }) });

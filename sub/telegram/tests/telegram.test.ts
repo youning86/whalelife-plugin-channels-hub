@@ -165,6 +165,7 @@ test("TelegramClient 长轮询入站：群 @ + 图片懒加载、单聊文本、
   assert.equal(group.senderName, "Alice");
   assert.equal(group.messageId, "10");
   assert.equal(group.mentioned, true);
+  assert.equal(group.atMentioned, true);
   assert.equal(group.text, "看");
   assert.equal(group.hasMedia, true);
   const attachments = await h.delivered[0].options.collectAttachments({ image: 4 * 1024 * 1024, audio: 16 * 1024 * 1024, file: 1024 * 1024, video: 0, maxAttachments: 32 });
@@ -202,6 +203,7 @@ test("Telegram 群触发增强：回复 Bot 视作 @、开头称呼 first_name�
   });
   const reply = h.delivered[0].event;
   assert.equal(reply.mentioned, true, "回复 Bot 消息视作 @");
+  assert.equal(reply.atMentioned, false, "回复 Bot 消息不算明确 @，不固定引用");
   assert.equal(reply.replyTo, "10");
   assert.equal(reply.quote.messageId, "10");
   assert.equal(reply.quote.senderId, "999");
@@ -210,6 +212,7 @@ test("Telegram 群触发增强：回复 Bot 视作 @、开头称呼 first_name�
   // 开头称呼 Bot 的 first_name
   await h.client.handleUpdate({ update_id: 2, message: { ...base, message_id: 31, text: "My 你好" } });
   assert.equal(h.delivered[1].event.mentioned, true);
+  assert.equal(h.delivered[1].event.atMentioned, false, "开头称呼 first_name 不算明确 @");
   await h.client.handleUpdate({ update_id: 3, message: { ...base, message_id: 32, text: "Myth 你好" } });
   assert.equal(h.delivered[2].event.mentioned, false);
   // 回复普通用户：不带 @，但保留引用

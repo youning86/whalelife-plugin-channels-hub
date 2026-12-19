@@ -282,7 +282,8 @@ export class TelegramClient {
     const media = messageMedia(message);
     const hasMedia = media.length > 0;
     const rawText = typeof message.text === "string" ? message.text : typeof message.caption === "string" ? message.caption : "";
-    let mentioned = kind === "group" ? extracted.mentioned : false;
+    const atMentioned = kind === "group" ? extracted.mentioned : false;
+    let mentioned = atMentioned;
     if (kind === "group" && !mentioned && isBotCalled(rawText, [this.botName, this.botUsername])) mentioned = true;
     let replyTo = "";
     let quote: HubQuote | undefined;
@@ -316,6 +317,7 @@ export class TelegramClient {
       messageId: String(message.message_id),
       text: extracted.text,
       mentioned,
+      atMentioned,
       hasMedia,
       ...(quote ? { quote } : {}),
       ...(replyTo ? { replyTo } : {}),

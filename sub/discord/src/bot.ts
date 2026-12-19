@@ -381,7 +381,8 @@ export class DiscordClient {
     const extracted = extractDiscordText(typeof message.content === "string" ? message.content : "", this.botId, message.mentions);
     const media = messageAttachments(message);
     const hasMedia = media.length > 0;
-    let mentioned = kind === "group" ? extracted.mentioned : false;
+    const atMentioned = kind === "group" ? extracted.mentioned : false;
+    let mentioned = atMentioned;
     if (kind === "group" && !mentioned && isBotCalled(extracted.text, [this.botUsername])) mentioned = true;
     const reference = message.referenced_message && typeof message.referenced_message === "object" ? message.referenced_message : null;
     let replyTo = reference && reference.id !== undefined ? String(reference.id).slice(0, 64)
@@ -411,6 +412,7 @@ export class DiscordClient {
       messageId,
       text: extracted.text,
       mentioned,
+      atMentioned,
       hasMedia,
       ...(quote ? { quote } : {}),
       ...(replyTo ? { replyTo } : {}),

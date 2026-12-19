@@ -13,7 +13,7 @@ const NOW = 1_700_000_000_000;
 function event(overrides: Partial<NormalizedEvent> = {}): NormalizedEvent {
   return {
     channel: "qq", account: "acc", kind: "group", conversationId: "g1", senderId: "u1",
-    senderName: "小明", messageId: "m1", text: "大家好", mentioned: false, fromSelf: false,
+    senderName: "小明", messageId: "m1", text: "大家好", mentioned: false, atMentioned: false, fromSelf: false,
     hasMedia: false, timestamp: NOW, ...overrides,
   };
 }

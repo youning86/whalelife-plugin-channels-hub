@@ -133,7 +133,7 @@ export class Hub {
   #replyModes = new Map<string, { mode: "text" | "voice"; at: number; keys: string[] }>();
   /** Agent 通过 channels_hub_quote_reply 工具设置的一次性引用回复标记（私聊默认不引用）。 */
   #replyQuotes = new Map<string, { at: number; keys: string[] }>();
-  /** 群聊主动插话（L2 Router）派发的一次性禁引用标记：插话回复默认直发，不引用触发消息。 */
+  /** 群聊默认直发的一次性禁引用标记：非 @ 触发（回复/称呼/全量消息）与 L2 主动插话，不引用触发消息。 */
   #suppressQuotes = new Map<string, number>();
   /** Agent 通过 channels_hub_send_image 工具排队的本条回复出站图片（会话/会话对象键 → 条目）。 */
   #outboundImages = new Map<string, { images: HubOutboundImage[]; bytes: number; at: number; keys: string[] }>();
@@ -429,9 +429,13 @@ export class Hub {
     text = limitText(text, MAX_HOST_TEXT);
     if (event.kind === "group") this.#remember(event, processedText);
 
-    // 群聊主动插话（L2 Router）默认直发：标记本条插话回复不引用触发它的群消息；
-    // 宿主出站 prepareOutbound 会消费该标记并返回 quote=false，四个子插件统一去掉 replyTo。
-    if (options.activeInterject) this.#markNoQuote({ channel: event.channel, account: event.account, peer });
+    // 默认引用策略：只有群聊里明确 @ 机器人触发的消息才固定引用原消息；
+    // 群聊中因回复机器人/称呼机器人/未 @ 全量消息触发的回复，以及 L2 主动插话，默认直发不引用。
+    // 标记由 prepareOutbound 一次性消费并返回 quote=false，各子插件统一去掉 replyTo；
+    // Agent 显式调用 channels_hub_quote_reply 的 quote=true 仍优先。
+    if (event.kind === "group" && (options.activeInterject || !event.atMentioned)) {
+      this.#markNoQuote({ channel: event.channel, account: event.account, peer });
+    }
 
     this.#stats.dispatched += 1;
     this.#record(event.channel, event.account, "dispatch", {
@@ -734,7 +738,7 @@ export class Hub {
     const quoteRequested = this.#consumeReplyQuote({ sessionId: input.sessionId, channel: input.channel, account: input.account, peer: input.peer });
     const noQuoteRequested = this.#consumeNoQuote({ sessionId: input.sessionId, channel: input.channel, account: input.account, peer: input.peer });
     const queuedImages = this.#consumeOutboundImages({ sessionId: input.sessionId, channel: input.channel, account: input.account, peer: input.peer });
-    // quote=true：Agent 显式要求引用；quote=false：群聊主动插话默认直发（Agent 显式 quote 优先）。
+    // quote=true：Agent 显式要求引用；quote=false：群聊非 @ 触发/主动插话默认直发（Agent 显式 quote 优先）。
     const quotePlan = quoteRequested ? { quote: true as const } : noQuoteRequested ? { quote: false as const } : {};
     const effectiveTtsMode = policy.ttsMode === "auto" ? (replyMode === "voice" ? "voice_only" : "off") : policy.ttsMode;
     if (!text.trim()) return { text, ...(queuedImages.length ? { images: queuedImages } : {}), ...quotePlan };

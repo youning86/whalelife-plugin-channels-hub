@@ -145,6 +145,7 @@ test("QQClient 连接、get_login_info 与群消息按父插件约定归一化�
   assert.equal(event.senderName, "小明");
   assert.equal(event.messageId, "77");
   assert.equal(event.mentioned, true);
+  assert.equal(event.atMentioned, true);
   assert.equal(event.fromSelf, false);
   assert.equal(event.hasMedia, false);
   assert.equal(event.timestamp, 1_700_000_000_000);
@@ -186,6 +187,7 @@ test("QQClient 群聊未 @ 时 mentioned=false；图片在父插件 collect 回�
   await flush();
   assert.equal(h.delivered.length, 1);
   assert.equal(h.delivered[0].event.mentioned, false);
+  assert.equal(h.delivered[0].event.atMentioned, false);
   assert.equal(h.delivered[0].event.hasMedia, true);
   assert.equal(h.delivered[0].event.text, "");
   assert.equal(fetched.length, 0, "下载只发生在父插件 collect 后调用 collectAttachments 时");
@@ -391,6 +393,7 @@ test("QQ 群触发增强：回复 Bot 视作 @（get_msg 或已发消息 ID）�
   assert.equal(h.delivered.length, 1);
   const replyEvent = h.delivered[0].event;
   assert.equal(replyEvent.mentioned, true, "回复 Bot 消息归一为 mentioned");
+  assert.equal(replyEvent.atMentioned, false, "回复 Bot 消息不算明确 @，不固定引用");
   assert.equal(replyEvent.replyTo, "555");
   assert.equal(replyEvent.quote.messageId, "555");
   assert.equal(replyEvent.quote.senderId, "123456");
@@ -419,6 +422,7 @@ test("QQ 群触发增强：回复 Bot 视作 @（get_msg 或已发消息 ID）�
   await flush();
   assert.equal(h.delivered.length, 2);
   assert.equal(h.delivered[1].event.mentioned, true, "回复自己刚发出的消息也视作 @");
+  assert.equal(h.delivered[1].event.atMentioned, false);
   assert.equal(h.delivered[1].event.replyTo, "777");
   assert.equal(h.delivered[1].event.quote, undefined, "get_msg 失败不影响入站");
 
@@ -430,6 +434,7 @@ test("QQ 群触发增强：回复 Bot 视作 @（get_msg 或已发消息 ID）�
   });
   await flush();
   assert.equal(h.delivered[2].event.mentioned, true);
+  assert.equal(h.delivered[2].event.atMentioned, false, "开头称呼触发不算明确 @");
   assert.equal(h.delivered[2].event.text, "小号 你好");
   socket.server({
     post_type: "message", message_type: "group", group_id: 999, user_id: 202, message_id: 84, time: 1_700_000_003,
@@ -452,6 +457,7 @@ test("QQ 群触发增强：回复 Bot 视作 @（get_msg 或已发消息 ID）�
     await flush();
   }
   assert.equal(h.delivered[4].event.mentioned, true);
+  assert.equal(h.delivered[4].event.atMentioned, false);
 
   // 5) 撤回通知转交父插件清理票据/历史
   socket.server({ post_type: "notice", notice_type: "group_recall", group_id: 999, user_id: 200, operator_id: 200, message_id: 81 });

@@ -188,6 +188,7 @@ test("KOOK Gateway 入站：/user/me → /gateway/index → Hello 上线 → KMa
   assert.equal(group.messageId, "m1");
   assert.equal(group.text, "/help");
   assert.equal(group.mentioned, true);
+  assert.equal(group.atMentioned, true);
   assert.equal(group.hasMedia, false);
   assert.equal(group.replyTo, "q1");
   assert.deepEqual(group.quote, { messageId: "q1", senderId: "U2", senderName: "Bob", text: "上一条" });
@@ -199,6 +200,7 @@ test("KOOK Gateway 入站：/user/me → /gateway/index → Hello 上线 → KMa
   } });
   await waitFor(() => h.delivered.length === 2);
   assert.equal(h.delivered[1].event.mentioned, false);
+  assert.equal(h.delivered[1].event.atMentioned, false);
   assert.equal(h.delivered[1].event.text, "hi @Other");
 
   // 开头称呼机器人昵称也视作 @，并清理开头称呼
@@ -208,6 +210,7 @@ test("KOOK Gateway 入站：/user/me → /gateway/index → Hello 上线 → KMa
   } });
   await waitFor(() => h.delivered.length === 3);
   assert.equal(h.delivered[2].event.mentioned, true);
+  assert.equal(h.delivered[2].event.atMentioned, false, "开头称呼机器人昵称不算明确 @，不固定引用");
   assert.equal(h.delivered[2].event.text, "在吗");
 
   // 图片消息：hasMedia=true，collect 阶段下载字节
@@ -248,6 +251,7 @@ test("KOOK Gateway 入站：/user/me → /gateway/index → Hello 上线 → KMa
   await waitFor(() => h.delivered.length === 7);
   assert.equal(h.delivered[6].event.text, "hello");
   assert.equal(h.delivered[6].event.mentioned, false);
+  assert.equal(h.delivered[6].event.atMentioned, false);
 
   // 机器人自己的消息不派发
   socket.server({ s: 0, sn: 8, d: { channel_type: "GROUP", type: 9, target_id: "CH1", author_id: "BOTKOOK", content: "self", msg_id: "m8", msg_timestamp: 1_700_000_000_007, extra: { type: 9, author: { ...author, id: "BOTKOOK" } } } });

@@ -11,7 +11,7 @@ import { decide, limitText, normalizeEvent, peerFor, type NormalizedEvent } from
 function event(overrides: Partial<NormalizedEvent> = {}): NormalizedEvent {
   return {
     channel: "qq", account: "acc", kind: "direct", conversationId: "100", senderId: "200",
-    senderName: "小明", messageId: "m1", text: "你好", mentioned: false, fromSelf: false,
+    senderName: "小明", messageId: "m1", text: "你好", mentioned: false, atMentioned: false, fromSelf: false,
     hasMedia: false, timestamp: 1_700_000_000_000, ...overrides,
   };
 }
@@ -222,6 +222,19 @@ test("配置术语别名：peerMode / requireMention / blacklist / whitelist 对
   assert.equal(fallback.groupSession, DEFAULT_POLICY.groupSession);
   assert.equal(Object.hasOwn(fallback, "peerMode"), false);
   assert.equal(Object.hasOwn(fallback, "blacklist"), false);
+});
+
+test("normalizeEvent 保留 atMentioned：显式 false 表示非 @ 触发，缺省时 mentioned=true 兼容视为 @ 触发", () => {
+  const base = { channel: "qq", account: "acc", kind: "group", conversationId: "g1", senderId: "u1", messageId: "m1", text: "你好", mentioned: true };
+  const named = normalizeEvent({ ...base, atMentioned: false }, CHANNEL_IDS)!;
+  assert.equal(named.mentioned, true);
+  assert.equal(named.atMentioned, false, "回复机器人/称呼机器人等非 @ 触发的 mentioned=true 不应视为 atMentioned");
+  const legacy = normalizeEvent({ ...base }, CHANNEL_IDS)!;
+  assert.equal(legacy.atMentioned, true, "旧子插件未提供 atMentioned 时按 mentioned 兼容");
+  const at = normalizeEvent({ ...base, atMentioned: true }, CHANNEL_IDS)!;
+  assert.equal(at.atMentioned, true);
+  const plain = normalizeEvent({ ...base, mentioned: false, atMentioned: false }, CHANNEL_IDS)!;
+  assert.equal(plain.atMentioned, false);
 });
 
 test("limitText 截断并保留代理对，超长正文不突破上限", () => {

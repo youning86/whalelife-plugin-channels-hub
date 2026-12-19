@@ -292,7 +292,7 @@ test("prepareOutbound 调用父插件 TTS 策略，保留 voice 字段；父插�
   assert.deepEqual(fallback, { text: "原回复" });
 });
 
-test("私聊默认去掉 replyTo 直接发送；显式 plan.quote=true 才保留引用；群聊保持原引用行为", async () => {
+test("私聊默认去掉 replyTo；群聊未标记 quote=false（即 @ 触发）保留引用，quote=false 直发，显式 plan.quote=true 保留引用", async () => {
   const base = {
     channel: "hub-qq", account: "123456", peer: "direct:200", sessionId: "s", text: "好", deliveryId: "d", replyTo: "77",
   };
@@ -303,7 +303,7 @@ test("私聊默认去掉 replyTo 直接发送；显式 plan.quote=true 才保留
   const kept = outgoingMessageFor(base as any, { text: "好", quote: true });
   assert.equal(kept.replyTo, "77", "Agent 显式要求引用时保留 replyTo");
   const group = outgoingMessageFor({ ...base, peer: "group:999:200" } as any, { text: "好" });
-  assert.equal(group.replyTo, "77", "群聊保持原有引用行为");
+  assert.equal(group.replyTo, "77", "群聊未带 quote 计划（父插件只对 @ 触发不标记 quote=false）时保留引用");
   const groupNoQuote = outgoingMessageFor({ ...base, peer: "group:999:200" } as any, { text: "插话", quote: false });
   assert.equal("replyTo" in groupNoQuote, false, "群聊主动插话 quote=false 直发，不引用");
   const directQuote = outgoingMessageFor(base as any, { text: "引用", quote: true });

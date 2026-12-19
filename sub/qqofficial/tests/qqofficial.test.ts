@@ -190,6 +190,7 @@ test("QQ 官方 Gateway：获取 token → /gateway/bot → Hello → Identify �
   assert.equal(group.messageId, "gm1");
   assert.equal(group.text, "你好");
   assert.equal(group.mentioned, true);
+  assert.equal(group.atMentioned, true);
   assert.equal(group.hasMedia, true);
   assert.equal(group.replyTo, "REFIDX_q1");
   assert.deepEqual(group.quote, { messageId: "REFIDX_q1", text: "quoted text", hasMedia: true });
@@ -202,6 +203,7 @@ test("QQ 官方 Gateway：获取 token → /gateway/bot → Hello → Identify �
   socket.server({ op: 0, s: 3, t: "GROUP_MESSAGE_CREATE", d: { id: "gm2", group_openid: "G1", author: { member_openid: "M1", member_nickname: "群友" }, content: "闲聊", mentions: [], attachments: [] } });
   await waitFor(() => h.delivered.length === 2);
   assert.equal(h.delivered[1].event.mentioned, false);
+  assert.equal(h.delivered[1].event.atMentioned, false);
   assert.equal(h.delivered[1].event.text, "闲聊");
   assert.equal(h.delivered[1].event.senderName, "群友");
   assert.equal(h.delivered[1].event.hasMedia, false);
@@ -214,6 +216,7 @@ test("QQ 官方 Gateway：获取 token → /gateway/bot → Hello → Identify �
   assert.equal(c2c.senderId, "U1");
   assert.equal(c2c.senderName, "Alice");
   assert.equal(c2c.mentioned, false);
+  assert.equal(c2c.atMentioned, false);
   assert.equal(c2c.text, "私聊你好");
 
   socket.server({ op: 0, s: 5, t: "AT_MESSAGE_CREATE", d: { id: "a1", channel_id: "C1", guild_id: "GUILD1", author: { id: "U2", username: "Bob" }, content: "<@!BOT1> 频道问", mentions: [{ id: "BOT1" }], attachments: [] } });
@@ -224,6 +227,7 @@ test("QQ 官方 Gateway：获取 token → /gateway/bot → Hello → Identify �
   assert.equal(guild.senderId, "U2");
   assert.equal(guild.senderName, "Bob");
   assert.equal(guild.mentioned, true);
+  assert.equal(guild.atMentioned, true);
   assert.equal(guild.text, "频道问");
 
   socket.server({ op: 0, s: 6, t: "DIRECT_MESSAGE_CREATE", d: { id: "d1", guild_id: "DMS1", channel_id: "DCH1", author: { id: "U3", username: "Carol" }, content: "频道私信", attachments: [] } });
@@ -233,6 +237,7 @@ test("QQ 官方 Gateway：获取 token → /gateway/bot → Hello → Identify �
   assert.equal(dm.conversationId, "DMS1");
   assert.equal(dm.senderId, "U3");
   assert.equal(dm.mentioned, false);
+  assert.equal(dm.atMentioned, false);
   assert.equal(dm.text, "频道私信");
 
   // 服务端心跳请求（op=1）要回 op=1

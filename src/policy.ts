@@ -63,6 +63,7 @@ export type NormalizedEvent = {
   messageId: string;
   text: string;
   mentioned: boolean;
+  atMentioned: boolean;
   fromSelf: boolean;
   hasMedia: boolean;
   quote?: HubQuote;
@@ -87,6 +88,8 @@ export function normalizeEvent(raw: unknown, channelIds: readonly ChannelId[]): 
     ? event.senderName.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80)
     : "";
   const timestamp = Number.isFinite(Number(event.timestamp)) && Number(event.timestamp) > 0 ? Number(event.timestamp) : Date.now();
+  const mentioned = event.mentioned === true;
+  const atMentioned = event.atMentioned === true || (event.atMentioned === undefined && mentioned);
   return {
     channel: event.channel as ChannelId,
     account,
@@ -96,7 +99,8 @@ export function normalizeEvent(raw: unknown, channelIds: readonly ChannelId[]): 
     senderName,
     messageId,
     text,
-    mentioned: event.mentioned === true,
+    mentioned,
+    atMentioned,
     fromSelf: event.fromSelf === true,
     hasMedia: event.hasMedia === true,
     ...(quote ? { quote } : {}),
