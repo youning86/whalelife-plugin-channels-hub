@@ -269,3 +269,62 @@ test("文件与视频优先交给 omni.read（听说读写）；omni 调用失�
   assert.equal(status.stats.media.videos, 2);
   assert.equal(status.stats.media.cached, 3);
 });
+
+test("视频原生多模态：omni.read 请求 native，抽帧转成消息图片随正文派发，无效帧被过滤；仅文本时保持文本摘要", async () => {
+  const calls: Array<{ input: any; options: any }> = [];
+  const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
+  const omni = {
+    featureEnabled: async () => true,
+    read: async (input: any, options: any) => {
+      calls.push({ input, options });
+      if (input.filename === "with-frames.mp4") {
+        return {
+          kind: "video", text: "", durationSeconds: 3.2, frames: 1, notes: ["未采样部分不要臆测"],
+          native: {
+            images: [
+              { mime: "image/jpeg", base64: Buffer.from(jpeg).toString("base64"), detail: "high" },
+              { mime: "image/gif", base64: Buffer.from("GIF89a-fake").toString("base64") },
+            ],
+            transcript: "视频里说的话",
+          },
+        };
+      }
+      return { kind: "video", text: "远端读模型摘要" };
+    },
+  };
+  const { service } = await setup({ omni });
+  const submit = async (messageId: string, attachments: any[]) => {
+    const collected = await service.ingest({
+      channel: "qq", account: "acc", kind: "direct", conversationId: "100", senderId: "200",
+      messageId, text: "", hasMedia: true,
+    });
+    assert.equal(collected.action, "collect");
+    if (collected.action !== "collect") throw new Error("unreachable");
+    return await service.submit({ ticket: collected.ticket, attachments });
+  };
+  const video = { kind: "video", filename: "with-frames.mp4", mime: "video/mp4", data: new TextEncoder().encode("mp4-bytes") };
+  const done = await submit("v1", [video]);
+  assert.equal(done.action, "dispatch");
+  if (done.action === "dispatch") {
+    assert.equal(done.images?.length, 1, "只保留合法的 JPEG 抽帧");
+    assert.equal(done.images?.[0].mimeType, "image/jpeg");
+    assert.equal(done.images?.[0].detail, "high");
+    assert.deepEqual([...done.images![0].data], [...jpeg]);
+    assert.match(done.message.text, /【视频：with-frames\.mp4 · 听说读写处理】\n时长 3\.2 秒，抽帧 1 张/);
+    assert.match(done.message.text, /音频转写：视频里说的话/);
+    assert.match(done.message.text, /说明：未采样部分不要臆测/);
+  }
+  const first = calls.find((call) => call.input.filename === "with-frames.mp4")!;
+  assert.equal(first.input.kind, "video");
+  assert.equal(first.input.native, true);
+  assert.equal(first.options.native, true);
+  assert.ok(first.options.signal instanceof AbortSignal);
+
+  // 远端读模型/旧版 omni 只返回文本：不附加图片，文本摘要照常进入正文
+  const textOnly = await submit("v2", [{ kind: "video", filename: "remote.mp4", mime: "video/mp4", data: new TextEncoder().encode("mp4-bytes") }]);
+  assert.equal(textOnly.action, "dispatch");
+  if (textOnly.action === "dispatch") {
+    assert.equal(textOnly.images, undefined);
+    assert.match(textOnly.message.text, /【视频：remote\.mp4 · 听说读写处理】\n远端读模型摘要\n【视频结束】/);
+  }
+});

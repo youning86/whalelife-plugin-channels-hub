@@ -21,7 +21,9 @@ import {
 import type { BaseContext, OptionalService } from "./shared/context.ts";
 import { CONFIG_FILE, sanitizeSettings } from "./src/config.ts";
 import { Hub, type HubMediaServices } from "./src/hub.ts";
+import type { ReadMediaResult } from "./src/media.ts";
 import { MediaCache } from "./src/media-cache.ts";
+import { IMAGE_LIMIT_BYTES, IMAGE_LIMIT_COUNT, toHubImage } from "./shared/media.ts";
 import { registerHubPage } from "./src/page.ts";
 import { registerTools } from "./src/tools.ts";
 
@@ -30,11 +32,27 @@ type AudioProvider = {
   synthesize?: (input: { text: string; voice?: string; language?: string }, options?: { signal?: AbortSignal }) => Promise<{ mime?: string; base64?: string } | null>;
 };
 
-type OmniReadResult = { text?: string; kind?: string; notes?: string[]; audioError?: string; truncated?: boolean } | null;
+type OmniReadNative = {
+  images?: Array<{ mime?: string; base64?: string; detail?: string }>;
+  question?: string;
+  transcript?: string;
+};
+
+type OmniReadResult = {
+  text?: string;
+  kind?: string;
+  notes?: string[];
+  audioError?: string;
+  truncated?: boolean;
+  transcript?: string;
+  durationSeconds?: number;
+  frames?: number;
+  native?: OmniReadNative;
+} | null;
 
 /** 「听说读写」插件 via ctx.provide("omni") 暴露的音频/文件/视频处理能力（听=ASR，说=TTS，读=文件/视频/图片）。 */
 type OmniService = AudioProvider & {
-  read?: (input: { base64?: string; mime?: string; filename?: string; kind?: "video" }, options?: { signal?: AbortSignal }) => Promise<OmniReadResult>;
+  read?: (input: { base64?: string; mime?: string; filename?: string; kind?: "video"; native?: boolean }, options?: { signal?: AbortSignal; native?: boolean }) => Promise<OmniReadResult>;
   featureEnabled?: (feature: string) => Promise<boolean>;
   getFeatures?: () => Promise<{ listen?: boolean; speak?: boolean; read?: boolean }>;
 };
@@ -83,20 +101,45 @@ export async function apply(ctx: BaseContext, options: { mediaDir?: string } = {
     if (!currentOmni || typeof currentOmni.read !== "function") throw new Error("未安装或未启用「听说读写」（omni）插件");
     if (!(await omniFeatureEnabled(currentOmni, "read"))) throw new Error("「听说读写」（omni）插件的「读」功能已禁用");
     try {
+      const native = input.native === true;
       const result = await currentOmni.read({
         base64: input.base64,
         ...(input.mime ? { mime: input.mime } : {}),
         ...(input.filename ? { filename: input.filename } : {}),
         ...(input.kind ? { kind: input.kind } : {}),
-      }, { signal: ctx.signal });
+        ...(native ? { native: true } : {}),
+      }, { signal: ctx.signal, ...(native ? { native: true } : {}) });
       if (!result || typeof result !== "object") return null;
-      return {
+      const normalized: ReadMediaResult = {
         ...(typeof result.text === "string" ? { text: result.text } : {}),
         ...(typeof result.kind === "string" ? { kind: result.kind } : {}),
         ...(Array.isArray(result.notes) ? { notes: result.notes.filter((note): note is string => typeof note === "string").slice(0, 20) } : {}),
         ...(typeof result.audioError === "string" && result.audioError ? { audioError: result.audioError.slice(0, 300) } : {}),
         ...(result.truncated === true ? { truncated: true } : {}),
+        ...(typeof result.transcript === "string" && result.transcript ? { transcript: result.transcript } : {}),
+        ...(typeof result.durationSeconds === "number" && Number.isFinite(result.durationSeconds) ? { durationSeconds: result.durationSeconds } : {}),
+        ...(typeof result.frames === "number" && Number.isFinite(result.frames) ? { frames: result.frames } : {}),
       };
+      // 原生多模态：把 omni 抽帧的 base64 校验并转成宿主可接收的图片块，随本条消息交给主模型。
+      const nativeImages = result.native && Array.isArray(result.native.images) ? result.native.images : [];
+      if (nativeImages.length) {
+        const frames: NonNullable<ReadMediaResult["images"]> = [];
+        for (const raw of nativeImages) {
+          if (frames.length >= IMAGE_LIMIT_COUNT) break;
+          const mime = typeof raw?.mime === "string" ? raw.mime.trim().toLowerCase() : "";
+          if (mime && !["image/png", "image/jpeg", "image/webp"].includes(mime)) continue;
+          if (typeof raw?.base64 !== "string" || !raw.base64) continue;
+          const frame = toHubImage(new Uint8Array(Buffer.from(raw.base64, "base64")), IMAGE_LIMIT_BYTES);
+          if (!frame) continue;
+          if (raw.detail === "low" || raw.detail === "high" || raw.detail === "auto") frame.detail = raw.detail;
+          frames.push(frame);
+        }
+        if (frames.length) normalized.images = frames;
+        if (!normalized.transcript && typeof result.native?.transcript === "string" && result.native.transcript) {
+          normalized.transcript = result.native.transcript;
+        }
+      }
+      return normalized;
     } catch (error: any) {
       throw new Error(String(error?.message ?? error).slice(0, 300));
     }

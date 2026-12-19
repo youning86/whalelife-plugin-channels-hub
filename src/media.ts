@@ -11,14 +11,25 @@
  * 子插件不解释媒体，只把平台原始附件交给这里。
  */
 import type { HubMediaSettings, HubAttachment, HubImage } from "../shared/contract.ts";
-import { AUDIO_LIMIT_BYTES, ATTACHMENT_LIMIT_COUNT, IMAGE_LIMIT_BYTES, IMAGE_LIMIT_COUNT, guessMime, toHubImage } from "../shared/media.ts";
+import { AUDIO_LIMIT_BYTES, ATTACHMENT_LIMIT_COUNT, IMAGE_LIMIT_BYTES, IMAGE_LIMIT_COUNT, IMAGE_TOTAL_LIMIT_BYTES, guessMime, toHubImage } from "../shared/media.ts";
 import { truncateText } from "../shared/text.ts";
 
 export type TranscribeFn = (input: { base64: string; mime?: string; filename?: string }) => Promise<string | null>;
 
-/** 「听说读写」（omni）读能力：返回抽取/理解后的文本。 */
-export type ReadMediaResult = { text?: string; kind?: string; notes?: string[]; audioError?: string; truncated?: boolean };
-export type ReadMediaFn = (input: { base64: string; mime?: string; filename?: string; kind?: "video" }) => Promise<ReadMediaResult | null>;
+/** 「听说读写」（omni）读能力：返回抽取/理解后的文本；视频可带原生抽帧图片（主模型直接看）。 */
+export type ReadMediaResult = {
+  text?: string;
+  kind?: string;
+  notes?: string[];
+  audioError?: string;
+  truncated?: boolean;
+  /** 原生多模态抽帧（已校验为 PNG/JPEG/WebP）；存在时正文随消息附图进入主模型。 */
+  images?: HubImage[];
+  transcript?: string;
+  durationSeconds?: number;
+  frames?: number;
+};
+export type ReadMediaFn = (input: { base64: string; mime?: string; filename?: string; kind?: "video"; native?: boolean }) => Promise<ReadMediaResult | null>;
 
 /** 缓存原始媒体文件：返回可交给模型的本地绝对路径。 */
 export type CacheMediaFn = (input: { bytes: Uint8Array; filename?: string; mime?: string }) => Promise<{ path: string }>;
@@ -139,11 +150,14 @@ async function cacheFallback(
     stats.cached += 1;
     const label = mediaLabel(kind);
     const type = [mime && mime !== "application/octet-stream" ? mime : "", data.length + " 字节"].filter(Boolean).join("，");
+    const hint = kind === "video"
+      ? "模型可按需告知用户该缓存路径，或在具备 omni_read 工具时直接用该绝对路径读取视频（抽帧与音频转写）。"
+      : "模型可按需告知用户该缓存路径，或使用可访问该路径的文件工具查看。";
     return [
       "【未处理" + label + "已缓存：" + filename + "】",
       "类型：" + label + "（" + type + "）",
       "路径：" + saved.path,
-      "说明：" + cleanReason(reason) + "。原始" + label + "已缓存到上述路径；模型可按需告知用户该缓存路径，或使用可访问该路径的文件工具查看。",
+      "说明：" + cleanReason(reason) + "。原始" + label + "已缓存到上述路径；" + hint,
       "【缓存媒体结束】",
     ].join("\n");
   } catch (error: any) {
@@ -249,19 +263,70 @@ export async function processAttachments(
         failure = "未安装或未启用「听说读写」（omni）插件的「读」";
       } else {
         try {
+          // 请求原生多模态资料：omni 开启「优先用主模型读图」时返回抽帧图片，由这里随消息附给主模型；
+          // omni 关闭该开关或未返回原生资料时回退为文本摘要（远端读模型）。
           const result = await context.readMedia({
             base64: Buffer.from(data).toString("base64"),
             mime,
             filename: name,
             kind: "video",
+            native: true,
           });
           const text = typeof result?.text === "string" ? result.text.trim() : "";
-          if (text) {
-            const extra = result?.audioError ? "\n（音频转写未完成：" + cleanReason(result.audioError) + "）" : "";
-            parts.push("【视频：" + name + " · 听说读写处理】\n" + truncateText(text, 30000) + extra + "\n【视频结束】");
+          const notes = Array.isArray(result?.notes)
+            ? result.notes.map(cleanReason).filter(Boolean).slice(0, 10)
+            : [];
+          // 只附加校验通过且未超过本轮图片张数/总字节上限的抽帧；放不下时保留文本或回退缓存。
+          const room = Math.max(0, IMAGE_LIMIT_COUNT - images.length);
+          let budget = IMAGE_TOTAL_LIMIT_BYTES - images.reduce((sum, image) => sum + image.data.length, 0);
+          const frames: HubImage[] = [];
+          if (Array.isArray(result?.images)) {
+            for (const candidate of result.images) {
+              if (frames.length >= room || budget <= 0) break;
+              const frame = candidate?.data instanceof Uint8Array && candidate.data.length > 0
+                ? toHubImage(candidate.data, Math.min(IMAGE_LIMIT_BYTES, budget))
+                : null;
+              if (!frame) continue;
+              if (candidate.detail === "low" || candidate.detail === "high" || candidate.detail === "auto") frame.detail = candidate.detail;
+              frames.push(frame);
+              budget -= frame.data.length;
+            }
+          }
+          if (frames.length > 0) {
+            images.push(...frames);
+            const block: string[] = ["【视频：" + name + " · 听说读写处理】"];
+            const meta: string[] = [];
+            if (typeof result?.durationSeconds === "number" && Number.isFinite(result.durationSeconds) && result.durationSeconds >= 0) {
+              meta.push("时长 " + result.durationSeconds + " 秒");
+            }
+            meta.push("抽帧 " + frames.length + " 张（随本条消息以图片附上）");
+            block.push(meta.join("，"));
+            const transcript = typeof result?.transcript === "string"
+              ? cleanTranscription(result.transcript)
+              : (typeof result?.text === "string" ? cleanTranscription(result.text) : "");
+            if (transcript) block.push("音频转写：" + transcript);
+            else if (result?.audioError) block.push("音频转写未完成：" + cleanReason(result.audioError));
+            if (notes.length) block.push("说明：" + notes.join("；"));
+            block.push("未采样或未转写的部分不要臆测。");
+            block.push("【视频结束】");
+            parts.push(block.join("\n"));
             continue;
           }
-          failure = "「听说读写」插件没有返回视频内容";
+          if (text) {
+            const extra: string[] = [];
+            if (result?.audioError) extra.push("（音频转写未完成：" + cleanReason(result.audioError) + "）");
+            if (notes.length) extra.push("说明：" + notes.join("；"));
+            const suffix = extra.length ? "\n" + extra.join("\n") : "";
+            parts.push("【视频：" + name + " · 听说读写处理】\n" + truncateText(text, 30000) + suffix + "\n【视频结束】");
+            continue;
+          }
+          if (Array.isArray(result?.images) && result.images.length > 0 && room === 0) {
+            failure = "本轮图片数量已达上限，无法附加视频抽帧";
+          } else if (Array.isArray(result?.images) && result.images.length > 0) {
+            failure = "「听说读写」插件返回的视频抽帧均无效或超过图片大小上限";
+          } else {
+            failure = "「听说读写」插件没有返回视频内容";
+          }
         } catch (error: any) {
           failure = "调用「听说读写」插件处理视频失败：" + String(error?.message ?? error).slice(0, 200);
           context.logger?.warn("视频交给听说读写处理失败，尝试缓存视频文件", { error: String(error?.message ?? error).slice(0, 200) });

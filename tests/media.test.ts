@@ -172,7 +172,7 @@ test("文件附件：优先交给 omni.read；omni 缺失/失败/文本读取关
 test("视频附件：交给 omni.read 处理；omni 缺失/失败时缓存原视频并返回路径；无字节/超限只留占位；无效图片缓存路径", async () => {
   const videoBytes = enc("fake-mp4-video-bytes");
   const readCalls: any[] = [];
-  const readMedia = async (input: any) => { readCalls.push(input); return { kind: "video", text: "视频画面摘要与音轨转写" }; };
+  let readMedia: (input: any) => Promise<any> = async (input: any) => { readCalls.push(input); return { kind: "video", text: "视频画面摘要与音轨转写" }; };
   const cached: any[] = [];
   const cacheMedia = async (input: any) => { cached.push(input); return { path: "/cache/" + input.filename }; };
   const processed = await processAttachments([
@@ -183,7 +183,70 @@ test("视频附件：交给 omni.read 处理；omni 缺失/失败时缓存原视
   assert.equal(processed.stats.videos, 1);
   assert.equal(readCalls[0].kind, "video");
   assert.equal(readCalls[0].filename, "clip.mp4");
+  assert.equal(readCalls[0].native, true);
   assert.equal(readCalls[0].base64, Buffer.from(videoBytes).toString("base64"));
+
+  // 原生多模态：omni 返回抽帧图片时，正文给出转写/说明，帧图片随消息附给主模型
+  const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
+  const nativeResult = await processAttachments([
+    { kind: "video", filename: "clip.mp4", mime: "video/mp4", data: videoBytes },
+  ], "看视频", {
+    settings: { ...DEFAULT_MEDIA },
+    readMedia: async () => ({
+      kind: "video",
+      text: "",
+      transcript: "音频里说的话",
+      durationSeconds: 7.8,
+      frames: 2,
+      notes: ["未采样部分不要臆测"],
+      images: [
+        { type: "image", mimeType: "image/jpeg", data: jpeg, detail: "high" },
+        { type: "image", mimeType: "image/jpeg", data: jpeg },
+      ],
+    }),
+  });
+  assert.equal(nativeResult.images.length, 2);
+  assert.equal(nativeResult.images[0].detail, "high");
+  assert.ok(nativeResult.text.includes("看视频\n【视频：clip.mp4 · 听说读写处理】\n时长 7.8 秒，抽帧 2 张（随本条消息以图片附上）\n音频转写：音频里说的话\n说明：未采样部分不要臆测\n未采样或未转写的部分不要臆测。\n【视频结束】"));
+
+  // 抽帧不能挤爆 16 张上限：已有 15 张图片时只附加 1 帧；已有 16 张时回退缓存
+  const fifteen = Array.from({ length: 15 }, () => ({ kind: "image", data: PNG_1X1 }));
+  const roomLimited = await processAttachments([
+    ...fifteen,
+    { kind: "video", filename: "clip.mp4", mime: "video/mp4", data: videoBytes },
+  ], "", {
+    settings: { ...DEFAULT_MEDIA },
+    readMedia: async () => ({
+      kind: "video", text: "", transcript: "声音", frames: 2,
+      images: [
+        { type: "image", mimeType: "image/jpeg", data: jpeg },
+        { type: "image", mimeType: "image/jpeg", data: jpeg },
+      ],
+    }),
+  });
+  assert.equal(roomLimited.images.length, 16);
+  assert.ok(roomLimited.text.includes("抽帧 1 张"));
+  const full = await processAttachments([
+    ...Array.from({ length: 16 }, () => ({ kind: "image", data: PNG_1X1 })),
+    { kind: "video", filename: "clip.mp4", mime: "video/mp4", data: videoBytes },
+  ], "", {
+    settings: { ...DEFAULT_MEDIA },
+    cacheMedia,
+    readMedia: async () => ({
+      kind: "video", text: "", frames: 1,
+      images: [{ type: "image", mimeType: "image/jpeg", data: jpeg }],
+    }),
+  });
+  assert.match(full.text, /【未处理视频已缓存：clip\.mp4】/);
+  assert.match(full.text, /本轮图片数量已达上限/);
+
+  // 只有文字（旧版 omni/远端读模型）：保留文本摘要并附上 omni 的说明
+  const textOnly = await processAttachments([{ kind: "video", filename: "clip.mp4", data: videoBytes }], "", {
+    settings: { ...DEFAULT_MEDIA },
+    readMedia: async () => ({ kind: "video", text: "只有音频转写", notes: ["未配置读模型，仅返回音频转写"], audioError: "ASR 超时" }),
+  });
+  assert.equal(textOnly.images.length, 0);
+  assert.ok(textOnly.text.includes("【视频：clip.mp4 · 听说读写处理】\n只有音频转写\n（音频转写未完成：ASR 超时）\n说明：未配置读模型，仅返回音频转写\n【视频结束】"));
 
   // omni.read 失败 → 缓存视频路径 + 说明
   const failed = await processAttachments([{ kind: "video", filename: "clip.mp4", mime: "video/mp4", data: videoBytes }], "", {

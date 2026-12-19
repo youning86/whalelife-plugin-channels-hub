@@ -7,6 +7,8 @@ import type { HubImage } from "./contract.ts";
 
 export const IMAGE_LIMIT_BYTES = 4 * 1024 * 1024;
 export const IMAGE_LIMIT_COUNT = 16;
+/** 宿主单条消息图片总字节上限（与 channel-images/tool-content 的 16 MiB 保持一致）。 */
+export const IMAGE_TOTAL_LIMIT_BYTES = 16 * 1024 * 1024;
 export const AUDIO_LIMIT_BYTES = 16 * 1024 * 1024;
 export const ATTACHMENT_LIMIT_COUNT = 32;
 
