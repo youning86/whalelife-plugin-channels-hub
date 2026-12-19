@@ -304,6 +304,10 @@ test("私聊默认去掉 replyTo 直接发送；显式 plan.quote=true 才保留
   assert.equal(kept.replyTo, "77", "Agent 显式要求引用时保留 replyTo");
   const group = outgoingMessageFor({ ...base, peer: "group:999:200" } as any, { text: "好" });
   assert.equal(group.replyTo, "77", "群聊保持原有引用行为");
+  const groupNoQuote = outgoingMessageFor({ ...base, peer: "group:999:200" } as any, { text: "插话", quote: false });
+  assert.equal("replyTo" in groupNoQuote, false, "群聊主动插话 quote=false 直发，不引用");
+  const directQuote = outgoingMessageFor(base as any, { text: "引用", quote: true });
+  assert.equal(directQuote.replyTo, "77", "Agent 显式 quote=true 时私聊保留引用");
   const noReply = { ...base } as any;
   delete noReply.replyTo;
   assert.deepEqual(outgoingMessageFor(noReply, { text: "好" }), noReply);

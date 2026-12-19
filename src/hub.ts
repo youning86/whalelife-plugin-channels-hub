@@ -133,6 +133,8 @@ export class Hub {
   #replyModes = new Map<string, { mode: "text" | "voice"; at: number; keys: string[] }>();
   /** Agent 通过 channels_hub_quote_reply 工具设置的一次性引用回复标记（私聊默认不引用）。 */
   #replyQuotes = new Map<string, { at: number; keys: string[] }>();
+  /** 群聊主动插话（L2 Router）派发的一次性禁引用标记：插话回复默认直发，不引用触发消息。 */
+  #suppressQuotes = new Map<string, number>();
   /** Agent 通过 channels_hub_send_image 工具排队的本条回复出站图片（会话/会话对象键 → 条目）。 */
   #outboundImages = new Map<string, { images: HubOutboundImage[]; bytes: number; at: number; keys: string[] }>();
   #adapters = new Map<string, HubAdapterView>();
@@ -427,6 +429,10 @@ export class Hub {
     text = limitText(text, MAX_HOST_TEXT);
     if (event.kind === "group") this.#remember(event, processedText);
 
+    // 群聊主动插话（L2 Router）默认直发：标记本条插话回复不引用触发它的群消息；
+    // 宿主出站 prepareOutbound 会消费该标记并返回 quote=false，四个子插件统一去掉 replyTo。
+    if (options.activeInterject) this.#markNoQuote({ channel: event.channel, account: event.account, peer });
+
     this.#stats.dispatched += 1;
     this.#record(event.channel, event.account, "dispatch", {
       ...(options.activeInterject ? { reason: "active_interject" } : {}),
@@ -596,6 +602,34 @@ export class Hub {
     return true;
   }
 
+  #markNoQuote(input: { channel: ChannelId; account: string; peer: string }): void {
+    const now = this.#now();
+    const ttlMs = 10 * 60 * 1000;
+    for (const [key, at] of [...this.#suppressQuotes]) {
+      if (now - at <= ttlMs) continue;
+      this.#suppressQuotes.delete(key);
+    }
+    if (this.#suppressQuotes.size > 1000) {
+      const oldest = [...this.#suppressQuotes.entries()].sort((a, b) => a[1] - b[1]);
+      for (const [key] of oldest.slice(0, oldest.length - 500)) this.#suppressQuotes.delete(key);
+    }
+    for (const key of this.#outboundKeys(input)) this.#suppressQuotes.set(key, now);
+  }
+
+  #consumeNoQuote(input: Pick<HubOutboundInput, "sessionId" | "channel" | "account" | "peer">): boolean {
+    const now = this.#now();
+    const ttlMs = 10 * 60 * 1000;
+    const candidates = this.#outboundKeys(input);
+    let matched = false;
+    for (const key of candidates) {
+      const at = this.#suppressQuotes.get(key);
+      if (at === undefined) continue;
+      this.#suppressQuotes.delete(key);
+      if (now - at <= ttlMs) matched = true;
+    }
+    return matched;
+  }
+
   #consumeReplyMode(input: Pick<HubOutboundInput, "sessionId" | "channel" | "account" | "peer">): "text" | "voice" | null {
     this.#pruneReplyModes();
     const candidates = this.#outboundKeys(input);
@@ -698,8 +732,10 @@ export class Hub {
     // Agent 自主选择：默认文字；Agent 本轮调用 channels_hub_reply_mode 选择 voice 时才合成语音（失败回退文字）。
     const replyMode = this.#consumeReplyMode({ sessionId: input.sessionId, channel: input.channel, account: input.account, peer: input.peer });
     const quoteRequested = this.#consumeReplyQuote({ sessionId: input.sessionId, channel: input.channel, account: input.account, peer: input.peer });
+    const noQuoteRequested = this.#consumeNoQuote({ sessionId: input.sessionId, channel: input.channel, account: input.account, peer: input.peer });
     const queuedImages = this.#consumeOutboundImages({ sessionId: input.sessionId, channel: input.channel, account: input.account, peer: input.peer });
-    const quotePlan = quoteRequested ? { quote: true as const } : {};
+    // quote=true：Agent 显式要求引用；quote=false：群聊主动插话默认直发（Agent 显式 quote 优先）。
+    const quotePlan = quoteRequested ? { quote: true as const } : noQuoteRequested ? { quote: false as const } : {};
     const effectiveTtsMode = policy.ttsMode === "auto" ? (replyMode === "voice" ? "voice_only" : "off") : policy.ttsMode;
     if (!text.trim()) return { text, ...(queuedImages.length ? { images: queuedImages } : {}), ...quotePlan };
     let imageError = "";

@@ -211,6 +211,12 @@ test("L2 Router 主动插话：按最少消息/同群冷却/用户冷却/概率�
     assert.match(second.message.text, /第一条/);
     assert.ok(second.message.text.endsWith("【以上是历史，下面是现在这条】\n第二条"));
   }
+  // 群聊主动插话的回复默认直发，不引用触发消息：plan.quote=false 仅消费一次
+  const interjectPlan = await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "group:g1:u1", text: "我也来说一句" });
+  assert.equal(interjectPlan.text, "我也来说一句");
+  assert.equal(interjectPlan.quote, false, "主动插话回复应标记 quote=false（群聊直发）");
+  const afterInterject = await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "group:g1:u1", text: "普通群聊回复" });
+  assert.equal(afterInterject.quote, undefined, "禁引用标记用后即消，后续普通群聊回复保持默认引用");
   let status = await hub.status();
   assert.equal(status.stats.dispatched, 1);
   assert.equal(status.recent[0].action, "dispatch");

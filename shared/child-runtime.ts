@@ -53,14 +53,20 @@ export type DeliverResult =
   | { action: "drop"; reason: string; error?: string; reasonDetail?: string };
 
 /**
- * 私聊默认直接发送，不引用/回复用户原消息：仅当父插件计划里 Agent 显式请求 quote=true 时保留
- * `message.replyTo`；群聊保持原有引用/回复行为不变。
+ * 引用回复过滤：
+ *   - plan.quote=false（群聊主动插话）= 明确不引用，私聊/群聊都去掉 replyTo 直发；
+ *   - plan.quote=true（Agent 显式调用 channels_hub_quote_reply）= 保留引用；
+ *   - 默认：私聊直接发送去掉 replyTo；群聊保持原有引用行为。
  */
 export function outgoingMessageFor(message: HostOutgoingMessage, plan?: HubOutboundPlan): HostOutgoingMessage {
+  if (!message.replyTo) return message;
+  if (plan?.quote === true) return message;
+  if (plan?.quote === false) {
+    const { replyTo: _dropped, ...rest } = message;
+    return rest as HostOutgoingMessage;
+  }
   const peer = typeof message?.peer === "string" ? message.peer : "";
   if (!peer.startsWith("direct:")) return message;
-  if (plan?.quote === true) return message;
-  if (!message.replyTo) return message;
   const { replyTo: _dropped, ...rest } = message;
   return rest as HostOutgoingMessage;
 }
