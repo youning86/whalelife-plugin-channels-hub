@@ -4,11 +4,14 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Hub } from "../src/hub.ts";
 import { DEFAULT_MEDIA, DEFAULT_POLICY, sanitizePolicy, sanitizeSettings, type HubSettings } from "../src/config.ts";
 import type { ChannelPolicy, HubInboundEvent } from "../shared/contract.ts";
 import { registerTools } from "../src/tools.ts";
-import { PNG_1X1, fakeContext } from "./helpers.ts";
+import { PNG_1X1, bytesResponse, fakeContext } from "./helpers.ts";
 
 const NOW = 1_700_000_000_000;
 
@@ -953,4 +956,165 @@ test("channels_hub_reply_mode 工具：仅 auto 策略生效，按当前渠道�
   // 非法参数 / 非渠道会话
   await assert.rejects(() => tool.run({ mode: "image" }, { id: "s-tool", channel: "hub-qq", account: "acc", peer: "direct:100" }), /只支持 text 或 voice/);
   await assert.rejects(() => tool.run({ mode: "text" }, { id: "web-session", channel: "web" }), /不在消息渠道会话中/);
+});
+
+test("prepareOutbound：Agent 排队图片随本条回复发送，与文字/语音/长回复图片组合并受张数与大小限制", async () => {
+  const synthCalls: string[] = [];
+  const pngB64 = Buffer.from(PNG_1X1).toString("base64");
+  const media = {
+    synthesize: async (input: { text: string }) => { synthCalls.push(input.text); return { mime: "audio/wav", base64: "UklGRg==" }; },
+  };
+  let clock = NOW;
+  const hub = new Hub({ settings: settingsWith({ ttsMode: "auto" }), now: () => clock, media });
+  const base = { channel: "qq" as const, account: "acc", peer: "direct:100", sessionId: "s-img" };
+  const image = { mime: "image/png" as const, base64: pngB64, filename: "a.png" };
+
+  // 默认纯文本 + 图片；图片用后即消
+  const queued = hub.queueOutboundImage({ image, bytes: PNG_1X1.length, ...base });
+  assert.equal(queued.count, 1);
+  const plan = await hub.prepareOutbound({ ...base, text: "看图" });
+  assert.equal(plan.text, "看图");
+  assert.equal(plan.voice, undefined);
+  assert.deepEqual(plan.images, [image]);
+  const again = await hub.prepareOutbound({ ...base, text: "下一条" });
+  assert.equal(again.images, undefined);
+  assert.equal(synthCalls.length, 0);
+
+  // 空正文 + 图片（仅发图片）也可发送
+  hub.queueOutboundImage({ image, bytes: PNG_1X1.length, ...base });
+  const onlyImage = await hub.prepareOutbound({ ...base, text: "" });
+  assert.deepEqual(onlyImage, { text: "", images: [image] });
+
+  // Agent 同时选语音：语音与图片都进计划
+  hub.queueOutboundImage({ image, bytes: PNG_1X1.length, ...base });
+  hub.setReplyMode({ mode: "voice", ...base });
+  const voiced = await hub.prepareOutbound({ ...base, text: "带图语音" });
+  assert.equal(voiced.text, "");
+  assert.equal(voiced.ttsApplied, true);
+  assert.equal(voiced.voice?.mime, "audio/wav");
+  assert.deepEqual(voiced.images, [image]);
+  assert.deepEqual(synthCalls, ["带图语音"]);
+
+  // 长回复自动转图片 + Agent 图片：分页在前，合计不超过 16 张
+  const longHub = new Hub({
+    settings: settingsWith({ ttsMode: "off", longReplyToImage: true, longReplyToImageThreshold: 50, longReplyToImageKeepText: false }),
+    now: () => clock,
+    renderImage: () => [Buffer.from("page-1"), Buffer.from("page-2")],
+  });
+  longHub.queueOutboundImage({ image, bytes: PNG_1X1.length, ...base });
+  const long = await longHub.prepareOutbound({ ...base, text: "长".repeat(60) });
+  assert.equal(long.imageApplied, true);
+  assert.equal(long.text, "");
+  assert.equal(long.images?.length, 3);
+  assert.equal(long.images?.[0].filename, "reply-1.png");
+  assert.equal(long.images?.[1].filename, "reply-2.png");
+  assert.equal(long.images?.[2].filename, "a.png");
+
+  // 单条最多 16 张、单张 ≤4 MiB、合计 ≤16 MiB
+  const limitHub = new Hub({ settings: settingsWith({ ttsMode: "off" }), now: () => clock });
+  for (let i = 0; i < 16; i += 1) {
+    limitHub.queueOutboundImage({ image: { mime: "image/png", base64: pngB64 }, bytes: 10, sessionId: "s-max", channel: "qq", account: "acc", peer: "direct:1" });
+  }
+  assert.throws(
+    () => limitHub.queueOutboundImage({ image: { mime: "image/png", base64: pngB64 }, bytes: 10, sessionId: "s-max", channel: "qq", account: "acc", peer: "direct:1" }),
+    /最多发送 16 张/,
+  );
+  assert.throws(
+    () => limitHub.queueOutboundImage({ image: { mime: "image/png", base64: pngB64 }, bytes: 4 * 1024 * 1024 + 1, sessionId: "s-big", channel: "qq", account: "acc", peer: "direct:2" }),
+    /不能超过 4 MiB/,
+  );
+  for (let i = 0; i < 4; i += 1) {
+    limitHub.queueOutboundImage({ image: { mime: "image/png", base64: pngB64 }, bytes: 4 * 1024 * 1024, sessionId: "s-total", channel: "qq", account: "acc", peer: "direct:3" });
+  }
+  assert.throws(
+    () => limitHub.queueOutboundImage({ image: { mime: "image/png", base64: pngB64 }, bytes: 1, sessionId: "s-total", channel: "qq", account: "acc", peer: "direct:3" }),
+    /合计不能超过 16 MiB/,
+  );
+
+  // 超时未发送的图片队列自动失效
+  limitHub.queueOutboundImage({ image: { mime: "image/png", base64: pngB64 }, bytes: 10, sessionId: "s-old", channel: "qq", account: "acc", peer: "direct:4" });
+  clock += 11 * 60 * 1000;
+  const expired = await limitHub.prepareOutbound({ channel: "qq", account: "acc", peer: "direct:4", sessionId: "s-old", text: "过期" });
+  assert.equal(expired.images, undefined);
+});
+
+test("channels_hub_send_image 工具：本地路径/omni 工作区相对路径/URL 入队，校验格式与大小", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "hub-send-image-"));
+  try {
+    const absFile = join(dir, "pic.png");
+    await writeFile(absFile, PNG_1X1);
+    await mkdir(join(dir, "pics"));
+    await writeFile(join(dir, "pics", "rel.png"), PNG_1X1);
+    const badFile = join(dir, "bad.gif");
+    await writeFile(badFile, Buffer.from("GIF89a-fake"));
+    const bigFile = join(dir, "big.png");
+    await writeFile(bigFile, PNG_1X1);
+    await truncate(bigFile, 4 * 1024 * 1024 + 1);
+
+    const hub = new Hub({ settings: settingsWith({ ttsMode: "off" }), now: () => NOW });
+    const env = fakeContext();
+    const fetchCalls: string[] = [];
+    registerTools(env.ctx, hub, {
+      workspaceRoot: async () => dir,
+      fetch: async (url: string) => { fetchCalls.push(url); return bytesResponse(PNG_1X1, 200, { "content-type": "image/png" }); },
+    });
+    const tool = env.tools.find((item) => item.name === "channels_hub_send_image");
+    assert.ok(tool, "应注册 channels_hub_send_image 工具");
+    assert.ok(tool.description.includes("PNG/JPEG/WebP"));
+    const session = { id: "s-send-img", channel: "hub-qq", account: "acc", peer: "direct:100" };
+
+    const first = await tool.run({ path: absFile }, session);
+    assert.equal(first.ok, true);
+    assert.equal(first.queued, 1);
+    assert.equal(first.mime, "image/png");
+    assert.equal(first.filename, "pic.png");
+    assert.equal(first.bytes, PNG_1X1.length);
+
+    const second = await tool.run({ url: "https://example.com/pics/demo.png?size=1" }, session);
+    assert.equal(second.queued, 2);
+    assert.equal(second.filename, "demo.png");
+    assert.deepEqual(fetchCalls, ["https://example.com/pics/demo.png?size=1"]);
+
+    const rel = await tool.run({ path: "pics/rel.png" }, { ...session, id: "s-rel", peer: "direct:101" });
+    assert.equal(rel.queued, 1);
+    assert.equal(rel.filename, "rel.png");
+
+    const plan = await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "direct:100", sessionId: "s-send-img", text: "给你看图" });
+    assert.equal(plan.text, "给你看图");
+    assert.equal(plan.images?.length, 2);
+    assert.equal(plan.images?.[0].filename, "pic.png");
+    assert.equal(plan.images?.[0].base64, Buffer.from(PNG_1X1).toString("base64"));
+    assert.equal(plan.images?.[1].filename, "demo.png");
+
+    await assert.rejects(() => tool.run({ path: badFile }, session), /仅接受 PNG \/ JPEG \/ WebP/);
+    await assert.rejects(() => tool.run({ path: bigFile }, session), /4 MiB/);
+    await assert.rejects(() => tool.run({ path: "../escape.png" }, session), /相对路径不能超出 omni 工作区/);
+    await assert.rejects(() => tool.run({ path: absFile, url: "https://example.com/x.png" }, session), /必须且只能提供一个/);
+    await assert.rejects(() => tool.run({}, session), /必须且只能提供一个/);
+    await assert.rejects(() => tool.run({ path: absFile }, { id: "web", channel: "web" }), /不在消息渠道会话中/);
+
+    // URL 返回非图片内容被拒绝
+    const env2 = fakeContext();
+    registerTools(env2.ctx, hub, {
+      fetch: async () => bytesResponse(Buffer.from("GIF89a"), 200, { "content-type": "image/gif" }),
+    });
+    const urlTool = env2.tools.find((item) => item.name === "channels_hub_send_image")!;
+    await assert.rejects(
+      () => urlTool.run({ url: "https://example.com/fake.png" }, { ...session, id: "s-url-bad", peer: "direct:102" }),
+      /仅接受 PNG \/ JPEG \/ WebP/,
+    );
+
+    // 渠道停用时拒绝
+    const disabled = settingsWith({ ttsMode: "off" });
+    disabled.channels.qq.enabled = false;
+    const disabledHub = new Hub({ settings: disabled, now: () => NOW });
+    const env3 = fakeContext();
+    registerTools(env3.ctx, disabledHub, { workspaceRoot: async () => dir });
+    await assert.rejects(
+      () => env3.tools.find((item) => item.name === "channels_hub_send_image")!.run({ path: absFile }, { ...session, id: "s-off" }),
+      /已停用/,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

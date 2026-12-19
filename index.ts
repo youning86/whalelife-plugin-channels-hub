@@ -55,6 +55,7 @@ type OmniService = AudioProvider & {
   read?: (input: { base64?: string; mime?: string; filename?: string; kind?: "video"; native?: boolean }, options?: { signal?: AbortSignal; native?: boolean }) => Promise<OmniReadResult>;
   featureEnabled?: (feature: string) => Promise<boolean>;
   getFeatures?: () => Promise<{ listen?: boolean; speak?: boolean; read?: boolean }>;
+  workspaceRoot?: () => Promise<string>;
 };
 
 export async function apply(ctx: BaseContext, options: { mediaDir?: string } = {}): Promise<void> {
@@ -229,6 +230,17 @@ export async function apply(ctx: BaseContext, options: { mediaDir?: string } = {
   };
   ctx.provide(HUB_SERVICE, service);
   registerHubPage(ctx, hub);
-  registerTools(ctx, hub);
+  registerTools(ctx, hub, {
+    workspaceRoot: async () => {
+      try {
+        const current = omni;
+        if (current && typeof current.workspaceRoot === "function") {
+          const root = await current.workspaceRoot();
+          if (typeof root === "string" && root.trim()) return root;
+        }
+      } catch { /* 无 omni 工作区时由工具回退当前目录 */ }
+      return null;
+    },
+  });
   ctx.logger.info("消息渠道中心已启动", { channels: [...CHANNEL_IDS], config: CONFIG_FILE });
 }

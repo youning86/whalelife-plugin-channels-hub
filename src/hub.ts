@@ -32,7 +32,7 @@ import {
   type HubStatus,
   type HubSubmitInput,
 } from "../shared/contract.ts";
-import { ATTACHMENT_LIMIT_COUNT, AUDIO_LIMIT_BYTES, IMAGE_LIMIT_BYTES } from "../shared/media.ts";
+import { ATTACHMENT_LIMIT_COUNT, AUDIO_LIMIT_BYTES, IMAGE_LIMIT_BYTES, IMAGE_LIMIT_COUNT, IMAGE_TOTAL_LIMIT_BYTES } from "../shared/media.ts";
 import { sanitizeAccountId } from "../shared/accounts.ts";
 import { cleanInboundText, formatQuoteBlock, safePreview, stripSourceLabels, truncateText } from "../shared/text.ts";
 import {
@@ -131,6 +131,8 @@ export class Hub {
   #router: ChannelRouter;
   /** Agent 通过 channels_hub_reply_mode 工具设置的一次性回复方式（会话/会话对象键 → 条目）。 */
   #replyModes = new Map<string, { mode: "text" | "voice"; at: number; keys: string[] }>();
+  /** Agent 通过 channels_hub_send_image 工具排队的本条回复出站图片（会话/会话对象键 → 条目）。 */
+  #outboundImages = new Map<string, { images: HubOutboundImage[]; bytes: number; at: number; keys: string[] }>();
   #adapters = new Map<string, HubAdapterView>();
   #knownAccounts = new Map<ChannelId, Set<string>>();
   #seen = new Map<string, number>();
@@ -535,11 +537,20 @@ export class Hub {
     }
   }
 
+  #outboundKeys(input: { sessionId?: string; channel?: string; account?: string; peer?: string }): string[] {
+    const keys: string[] = [];
+    const sessionId = typeof input.sessionId === "string" ? input.sessionId.trim().slice(0, 200) : "";
+    const channel = typeof input.channel === "string" ? input.channel.trim().slice(0, 64) : "";
+    const account = typeof input.account === "string" ? input.account.trim().slice(0, 200) : "";
+    const peer = typeof input.peer === "string" ? input.peer.trim().slice(0, 300) : "";
+    if (sessionId) keys.push("s:" + sessionId);
+    if (channel && peer) keys.push("p:" + channel + "\0" + account + "\0" + peer);
+    return keys;
+  }
+
   #consumeReplyMode(input: Pick<HubOutboundInput, "sessionId" | "channel" | "account" | "peer">): "text" | "voice" | null {
     this.#pruneReplyModes();
-    const candidates: string[] = [];
-    if (typeof input.sessionId === "string" && input.sessionId.trim()) candidates.push("s:" + input.sessionId.trim());
-    if (input.channel && input.peer) candidates.push("p:" + input.channel + "\0" + (input.account ?? "") + "\0" + input.peer);
+    const candidates = this.#outboundKeys(input);
     const matched: Array<{ mode: "text" | "voice"; at: number; keys: string[] }> = [];
     for (const key of candidates) {
       const entry = this.#replyModes.get(key);
@@ -553,16 +564,97 @@ export class Hub {
     return matched[0].mode;
   }
 
+  /**
+   * Agent 通过 channels_hub_send_image 工具把图片加入当前会话的下一条出站回复。
+   * 同一轮多次调用会累积；受单张 ≤4 MiB、最多 16 张、合计 ≤16 MiB 限制，发送后即消费。
+   */
+  queueOutboundImage(input: {
+    image: HubOutboundImage;
+    bytes?: number;
+    sessionId?: string; channel?: string; account?: string; peer?: string;
+  }): { count: number; bytes: number } {
+    const image = input?.image;
+    if (!image || typeof image.base64 !== "string" || !image.base64) throw Error("图片内容为空");
+    const base64 = image.base64;
+    if (!["image/png", "image/jpeg", "image/webp"].includes(image.mime)) throw Error("图片仅支持 PNG / JPEG / WebP");
+    const bytes = Number.isFinite(Number(input.bytes)) && Number(input.bytes) > 0
+      ? Math.floor(Number(input.bytes))
+      : Buffer.from(base64, "base64").length;
+    if (bytes <= 0 || bytes > IMAGE_LIMIT_BYTES) throw Error("单张图片不能超过 4 MiB");
+    const keys = this.#outboundKeys(input);
+    if (!keys.length) throw Error("缺少当前渠道会话信息，无法排队发送图片");
+    this.#pruneOutboundImages();
+    let entry = keys.map((key) => this.#outboundImages.get(key)).find(Boolean);
+    if (!entry) {
+      entry = { images: [], bytes: 0, at: this.#now(), keys };
+    } else {
+      // 已有条目：把本次键并入，保证后续按任意键都能命中同一组图片。
+      for (const key of keys) if (!entry.keys.includes(key)) entry.keys.push(key);
+    }
+    if (entry.images.length >= IMAGE_LIMIT_COUNT) throw Error("单条回复最多发送 " + IMAGE_LIMIT_COUNT + " 张图片");
+    if (entry.bytes + bytes > IMAGE_TOTAL_LIMIT_BYTES) throw Error("单条回复图片合计不能超过 16 MiB");
+    entry.images.push({ mime: image.mime, base64, ...(image.filename ? { filename: image.filename } : {}) });
+    entry.bytes += bytes;
+    entry.at = this.#now();
+    for (const key of entry.keys) this.#outboundImages.set(key, entry);
+    return { count: entry.images.length, bytes: entry.bytes };
+  }
+
+  #pruneOutboundImages(): void {
+    const now = this.#now();
+    const ttlMs = 10 * 60 * 1000;
+    for (const [key, entry] of [...this.#outboundImages]) {
+      if (now - entry.at <= ttlMs) continue;
+      for (const entryKey of entry.keys) this.#outboundImages.delete(entryKey);
+      this.#outboundImages.delete(key);
+    }
+    if (this.#outboundImages.size > 2000) {
+      const entries = [...new Set(this.#outboundImages.values())].sort((a, b) => a.at - b.at);
+      for (const entry of entries.slice(0, entries.length - 1000)) {
+        for (const entryKey of entry.keys) this.#outboundImages.delete(entryKey);
+      }
+    }
+  }
+
+  #consumeOutboundImages(input: Pick<HubOutboundInput, "sessionId" | "channel" | "account" | "peer">): HubOutboundImage[] {
+    this.#pruneOutboundImages();
+    const candidates = this.#outboundKeys(input);
+    const matched: Array<{ images: HubOutboundImage[]; bytes: number; at: number; keys: string[] }> = [];
+    for (const key of candidates) {
+      const entry = this.#outboundImages.get(key);
+      if (entry && !matched.includes(entry)) matched.push(entry);
+    }
+    if (!matched.length) return [];
+    for (const entry of matched) {
+      for (const entryKey of entry.keys) this.#outboundImages.delete(entryKey);
+    }
+    matched.sort((a, b) => a.at - b.at);
+    const merged: HubOutboundImage[] = [];
+    let bytes = 0;
+    for (const entry of matched) {
+      for (const image of entry.images) {
+        if (merged.length >= IMAGE_LIMIT_COUNT) break;
+        const size = Buffer.from(image.base64, "base64").length;
+        if (bytes + size > IMAGE_TOTAL_LIMIT_BYTES) continue;
+        merged.push(image);
+        bytes += size;
+      }
+    }
+    return merged;
+  }
+
   async prepareOutbound(input: HubOutboundInput): Promise<HubOutboundPlan> {
     const text = stripSourceLabels(typeof input?.text === "string" ? input.text : "");
-    if (!text.trim()) return { text };
     if (!CHANNEL_IDS.includes(input?.channel)) return { text };
     const policy = this.#policyFor(input.channel, input.account);
     // Agent 自主选择：默认文字；Agent 本轮调用 channels_hub_reply_mode 选择 voice 时才合成语音（失败回退文字）。
     const replyMode = this.#consumeReplyMode({ sessionId: input.sessionId, channel: input.channel, account: input.account, peer: input.peer });
+    const queuedImages = this.#consumeOutboundImages({ sessionId: input.sessionId, channel: input.channel, account: input.account, peer: input.peer });
     const effectiveTtsMode = policy.ttsMode === "auto" ? (replyMode === "voice" ? "voice_only" : "off") : policy.ttsMode;
+    if (!text.trim()) return { text, ...(queuedImages.length ? { images: queuedImages } : {}) };
     let imageError = "";
     // 长回复转图片：严格超过阈值（按 Unicode 字符数）时转成 PNG；成功则跳过 TTS，避免同时发长语音/长文本刷屏。
+    // Agent 主动排队的图片与长回复分页合并（分页优先保留，合计不超过 16 张）。
     if (policy.longReplyToImage) {
       const length = Array.from(text).length;
       if (length > policy.longReplyToImageThreshold) {
@@ -578,7 +670,7 @@ export class Hub {
             this.#stats.image.pages += images.length;
             return {
               text: policy.longReplyToImageKeepText ? text : "",
-              images,
+              images: [...images, ...queuedImages].slice(0, IMAGE_LIMIT_COUNT),
               imageApplied: true,
             };
           }
@@ -589,7 +681,11 @@ export class Hub {
         }
       }
     }
-    const failedPlan = (plan: HubOutboundPlan): HubOutboundPlan => imageError ? { ...plan, imageError } : plan;
+    const failedPlan = (plan: HubOutboundPlan): HubOutboundPlan => ({
+      ...plan,
+      ...(imageError ? { imageError } : {}),
+      ...(queuedImages.length ? { images: queuedImages } : {}),
+    });
     if (effectiveTtsMode === "off") return failedPlan({ text });
     this.#stats.tts.requested += 1;
     const synthesize = this.#media?.synthesize;

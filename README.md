@@ -18,7 +18,8 @@
     - **缓存保留与大小限制**：`data/media/` 所有照片/视频/语音/文件默认最多保留 **7 天**（`cacheRetentionDays` 可配置），单个缓存文件默认上限 **16 MiB**（`cacheMaxFileBytes` 可配置）；QQ 群文件/群空间上传通知（`group_upload`）默认不下载、不缓存，除非 LLM 主动要求保存；
     - 文本类文件缓存开关、最大附件数、票据有效期、视频上限、缓存保留天数/单文件上限均可配置；平台撤回/删除事件清理待提交票据与群历史；
   - **出站 TTS**：父插件按渠道 `ttsMode` 调用 omni「说」合成语音（omni 未启用/不可用时自动回退文本）；默认 `ttsMode="auto"` 由 Agent 每轮通过 `channels_hub_reply_mode` 工具自主选择文字或语音（未调用默认文字；语音合成失败自动回退文字），也支持固定 `off` / `voice_only` / `voice_and_text`；`zonos` / `voice` 旧插件已被 omni 上位替代，不再接入；
-  - **长回复转图片（防刷屏）**：出站前若回复字符数严格超过 `longReplyToImageThreshold` 且渠道开启 `longReplyToImage`，父插件用内置纯 Node 渲染器把回复排成白底长图 PNG（自动换行、Markdown 轻量降噪、超高自动分页），子插件按平台发送图片；可配置只发图片或同时发送文字版；渲染失败自动回退普通文本/TTS 流程；
+  - **Agent 主动发送图片**：新增工具 `channels_hub_send_image`，Agent 在本轮回复前附上图片路径（绝对路径，或相对 omni 工作区的路径；支持 PNG/JPEG/WebP，单张 ≤4 MiB、单条回复最多 16 张且合计 ≤16 MiB）或 http/https 图片地址，图片会在文字回复前随本条回复发送，失败/超限不会排队；不负责图片来源或图库管理；
+  - **长回复转图片（防刷屏）**：出站前若回复字符数严格超过 `longReplyToImageThreshold` 且渠道开启 `longReplyToImage`，父插件用内置纯 Node 渲染器把回复排成白底长图 PNG（自动换行、Markdown 轻量降噪、超高自动分页），子插件按平台发送图片；可配置只发图片或同时发送文字版；渲染失败自动回退普通文本/TTS 流程；与 Agent 主动排队的图片合并（合计不超过 16 张，自动分页优先保留）；
   - 总览页与只读状态工具。
 - **子插件** 只做各自平台的协议收发与原始内容归一化：
   - `sub/qq`：QQ（OneBot 11，正向 WebSocket，对接 SnowLuma 等实现）
@@ -102,9 +103,11 @@ WhaleLife 主干：人格、记忆、会话、模型、工具、回复
   ▼
 子插件：先调用父插件 prepareOutbound({ channel, account, peer, text })
   ├─ 清理模型复述的【历史来源 …】标注
+  ├─ 取出并清空 Agent 本轮通过 channels_hub_send_image 排队的图片（一次性，10 分钟未发送自动过期）
+  │     这些图片会附加到下方各返回分支的 plan.images（与文字/语音/长回复图片一起发送）
   ├─ longReplyToImage=true 且 Unicode 字符数 > longReplyToImageThreshold：
   │     内置字体渲染为 PNG（640 宽、自动换行、超高按页高 3600 自动分页）
-  │     成功 → { text: keepText ? 原文 : "", images: [{ mime:"image/png", base64, filename }], imageApplied:true }
+  │     成功 → { text: keepText ? 原文 : "", images: [长回复分页..., Agent 排队图片...], imageApplied:true }
   │     该条跳过 TTS；keepText=false 只发图片、true 图片+文字都发
   │     渲染失败 → 记录 imageError，继续走下方普通文本/TTS 流程
   ├─ 该渠道 ttsMode = off → 返回 { text }
@@ -126,6 +129,8 @@ WhaleLife 主干：人格、记忆、会话、模型、工具、回复
 ```
 
 父插件不持有任何平台连接或密钥；子插件不持有过滤/权限/AI/ASR/TTS 配置。父子之间只通过纯数据 RPC 与事件通信，不传递回调对象。
+
+**Agent 主动发图**：Agent 在一轮对话中调用 `channels_hub_send_image({ path })`（本地路径；绝对路径，或相对 omni 工作区的路径，便于直接使用 omni SVG/ComfyUI/自存图库返回的路径）或 `{ url }`（http/https，不跟随重定向、20 秒超时、≤4 MiB）。工具校验图片魔数与大小后把图片排入当前渠道会话的本条回复队列，支持多次调用累积；最终回复时 `prepareOutbound` 把图片合并进 `HubOutboundPlan.images`，各子插件按「语音 → 图片 → 文字」顺序发送，文字作为配文。未发送的队列 10 分钟自动失效；超过 16 张 / 单张 4 MiB / 合计 16 MiB 会在工具调用时直接报错，不会部分排队。仅支持 PNG/JPEG/WebP。
 
 ## 目录结构
 
@@ -149,7 +154,7 @@ whalelife-plugin-channels-hub/
 │  ├─ text-image.ts            长回复转图片：纯 Node TrueType 解析/光栅化 + PNG 编码 + 自动换行分页
 │  ├─ hub.ts                   Hub 运行时（去重/限频/票据/媒体/群历史/统计/长回复转图片/TTS 策略）
 │  ├─ page.ts                  父插件统一设置页（左侧竖排标签 + 渠道卡片 + 账号标签 + 媒体/长回复转图片/TTS）
-│  └─ tools.ts                 工具 channels_hub_status（只读状态）与 channels_hub_reply_mode（Agent 自主选择本条文字/语音）
+│  └─ tools.ts                 工具 channels_hub_status（只读状态）、channels_hub_reply_mode（Agent 自主选择本条文字/语音）、channels_hub_send_image（Agent 附图片路径随本条回复发送图片）
 ├─ assets/
 │  ├─ NotoSansSC-Medium-gb2312.ttf  内置中文字体子集（GB2312 常用字 + 英文/数字/标点）
 │  └─ OFL-NotoSansCJK.txt           字体授权（SIL Open Font License 1.1）
@@ -495,15 +500,15 @@ whalelife-plugin-channels-hub/
 
 ```bash
 npm run check        # tsc --noEmit（需要本地 devDependencies：@types/node、typescript）
-npm test             # 140 项单元测试：父插件策略/账号覆盖/渠道级即时开关/长回复转图片/文字转 PNG 渲染/omni 音频与文件视频处理/媒体缓存回退/人格路由/L2主动插话 Router/Hub/媒体/入站清洗/引用与触发/撤回清理/可观测性统计/子运行时/页面（含左侧竖排标签与渠道隐藏） + 四个子插件多账号配置、渠道开关、协议、附件、图片出站、视频下载与 TTS 计划
+npm test             # 142 项单元测试：父插件策略/账号覆盖/渠道级即时开关/长回复转图片/文字转 PNG 渲染/omni 音频与文件视频处理/媒体缓存回退/人格路由/L2主动插话 Router/Hub/媒体/入站清洗/引用与触发/撤回清理/可观测性统计/子运行时/页面（含左侧竖排标签与渠道隐藏） + 四个子插件多账号配置、渠道开关、协议、附件、图片出站、视频下载与 TTS 计划
 npm run test:linux   # 构建 Dockerfile.test（node:24-alpine）并在容器内跑同一套单元测试
 npm run test:docker  # 真实 WhaleLife Linux 镜像端到端测试（父插件 + QQ 子插件 + 假 omni 听说读写可选服务）
 ```
 
 当前环境实测结果：
 
-- Windows Node 24.19：`npm run check` 通过；`npm test` **140/140 通过**。
-- Linux `node:24-alpine`：`npm run test:linux` **140/140 通过**。
+- Windows Node 24.19：`npm run check` 通过；`npm test` **142/142 通过**。
+- Linux `node:24-alpine`：`npm run test:linux` **142/142 通过**。
 - 真实 WhaleLife 镜像（`docker.lan/whalelife:latest`，0.1.25）：`npm run test:docker` 通过，验证了：
   - 父插件 `channels-hub`、子插件 `channels-hub/qq`、假 `omni`（听说读写）可选服务插件同时 `active`；
   - 子插件通过纯数据 RPC 调用父插件 `channels-hub` 服务（`policy` / `ingest` / `submit` / `prepareOutbound` / `reportAdapter`）；
