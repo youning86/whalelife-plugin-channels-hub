@@ -8,7 +8,7 @@
  */
 import { HUB_SERVICE, type HubApi } from "../../shared/contract.ts";
 import type { ChannelChildContext, HostOutgoingMessage } from "../../shared/context.ts";
-import { ChannelChild } from "../../shared/child-runtime.ts";
+import { ChannelChild, outgoingMessageFor } from "../../shared/child-runtime.ts";
 import { QQClient, testConnection } from "./src/bot.ts";
 import { CONFIG_FILE, mergeAccounts, parseConfig, redactAccounts, type Account, type AccountsConfig } from "./src/config.ts";
 import { registerQQPage } from "./src/page.ts";
@@ -39,7 +39,7 @@ export async function apply(ctx: ChannelChildContext): Promise<void> {
         if (!slot.client) throw new Error("QQ 账号 " + slot.id + " 尚未连接，无法发送");
         const signal = AbortSignal.any([options.signal, ctx.signal]);
         const plan = await slot.child.prepareOutbound(message);
-        await slot.client.send(message, { signal }, plan);
+        await slot.client.send(outgoingMessageFor(message, plan), { signal }, plan);
       },
     });
     slot.child = child;

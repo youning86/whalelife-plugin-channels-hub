@@ -5,7 +5,7 @@
 /** 「消息渠道中心 / Discord」子插件入口：支持多个 Bot 账号，每个账号独立 Gateway 连接与适配器注册。 */
 import { HUB_SERVICE, type HubApi } from "../../shared/contract.ts";
 import type { ChannelChildContext, HostOutgoingMessage } from "../../shared/context.ts";
-import { ChannelChild } from "../../shared/child-runtime.ts";
+import { ChannelChild, outgoingMessageFor } from "../../shared/child-runtime.ts";
 import { DiscordClient, testDiscord } from "./src/bot.ts";
 import { CONFIG_FILE, mergeAccounts, parseConfig, redactAccounts, type Account, type AccountsConfig } from "./src/config.ts";
 import { registerDiscordPage } from "./src/page.ts";
@@ -36,7 +36,7 @@ export async function apply(ctx: ChannelChildContext): Promise<void> {
         if (!slot.client) throw new Error("Discord 账号 " + slot.id + " 尚未连接，无法发送");
         const signal = AbortSignal.any([options.signal, ctx.signal]);
         const plan = await slot.child.prepareOutbound(message);
-        await slot.client.send(message, { signal }, plan);
+        await slot.client.send(outgoingMessageFor(message, plan), { signal }, plan);
       },
     });
     slot.child = child;

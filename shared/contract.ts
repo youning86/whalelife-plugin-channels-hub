@@ -169,6 +169,8 @@ export type HubOutboundPlan = {
   imageApplied?: boolean;
   /** 转图片失败时的原因（已回退为普通文本/TTS 流程）。 */
   imageError?: string;
+  /** Agent 显式请求引用/回复原消息（私聊默认直接发送不引用，仅此标记为 true 时保留 replyTo；群聊保持原引用行为）。 */
+  quote?: boolean;
 };
 
 export type HubOutboundInput = {

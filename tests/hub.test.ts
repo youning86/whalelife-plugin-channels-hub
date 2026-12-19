@@ -1122,3 +1122,29 @@ test("channels_hub_send_image 工具：本地路径/omni 工作区相对路径/U
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("channels_hub_quote_reply 工具：Agent 显式请求私聊引用回复只生效一次，默认不返回 quote", async () => {
+  const hub = new Hub({ settings: settingsWith(), now: () => NOW });
+  const env = fakeContext();
+  registerTools(env.ctx, hub);
+  const tool = env.tools.find((item) => item.name === "channels_hub_quote_reply");
+  assert.ok(tool, "应注册 channels_hub_quote_reply 工具");
+  assert.ok(tool.description.includes("私聊"));
+  const session = { id: "s-quote", channel: "hub-qq", account: "acc", peer: "direct:100" };
+  const base = { channel: "qq" as const, account: "acc", peer: "direct:100", sessionId: "s-quote" };
+
+  const normal = await hub.prepareOutbound({ ...base, text: "普通回复" });
+  assert.deepEqual(normal, { text: "普通回复" });
+  assert.equal(normal.quote, undefined);
+
+  const result = await tool.run({}, session);
+  assert.equal(result.ok, true);
+  assert.equal(result.quote, true);
+  const quoted = await hub.prepareOutbound({ ...base, text: "引用回复" });
+  assert.deepEqual(quoted, { text: "引用回复", quote: true });
+  const next = await hub.prepareOutbound({ ...base, text: "下一条" });
+  assert.equal(next.quote, undefined, "引用标记用后即消");
+
+  await assert.rejects(() => tool.run({}, { id: "web", channel: "web" }), /不在消息渠道会话中/);
+  await assert.rejects(() => tool.run({}, { id: "s-no-channel" }), /不在消息渠道会话中/);
+});

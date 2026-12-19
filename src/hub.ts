@@ -131,6 +131,8 @@ export class Hub {
   #router: ChannelRouter;
   /** Agent 通过 channels_hub_reply_mode 工具设置的一次性回复方式（会话/会话对象键 → 条目）。 */
   #replyModes = new Map<string, { mode: "text" | "voice"; at: number; keys: string[] }>();
+  /** Agent 通过 channels_hub_quote_reply 工具设置的一次性引用回复标记（私聊默认不引用）。 */
+  #replyQuotes = new Map<string, { at: number; keys: string[] }>();
   /** Agent 通过 channels_hub_send_image 工具排队的本条回复出站图片（会话/会话对象键 → 条目）。 */
   #outboundImages = new Map<string, { images: HubOutboundImage[]; bytes: number; at: number; keys: string[] }>();
   #adapters = new Map<string, HubAdapterView>();
@@ -548,6 +550,52 @@ export class Hub {
     return keys;
   }
 
+  /** 记录 Agent 显式要求引用/回复原消息（只影响当前这一条回复，发送后即消费，10 分钟未消费自动过期）。 */
+  setReplyQuote(input: { sessionId?: string; channel?: string; account?: string; peer?: string }): { quote: true } {
+    const keys = this.#outboundKeys(input);
+    if (!keys.length) throw Error("缺少当前渠道会话信息，无法设置引用回复");
+    this.#pruneReplyQuotes();
+    for (const [key, entry] of [...this.#replyQuotes]) {
+      if (!keys.some((candidate) => entry.keys.includes(candidate))) continue;
+      for (const entryKey of entry.keys) this.#replyQuotes.delete(entryKey);
+      this.#replyQuotes.delete(key);
+    }
+    const entry = { at: this.#now(), keys };
+    for (const key of keys) this.#replyQuotes.set(key, entry);
+    return { quote: true };
+  }
+
+  #pruneReplyQuotes(): void {
+    const now = this.#now();
+    const ttlMs = 10 * 60 * 1000;
+    for (const [key, entry] of [...this.#replyQuotes]) {
+      if (now - entry.at <= ttlMs) continue;
+      for (const entryKey of entry.keys) this.#replyQuotes.delete(entryKey);
+      this.#replyQuotes.delete(key);
+    }
+    if (this.#replyQuotes.size > 2000) {
+      const entries = [...new Set(this.#replyQuotes.values())].sort((a, b) => a.at - b.at);
+      for (const entry of entries.slice(0, entries.length - 1000)) {
+        for (const entryKey of entry.keys) this.#replyQuotes.delete(entryKey);
+      }
+    }
+  }
+
+  #consumeReplyQuote(input: Pick<HubOutboundInput, "sessionId" | "channel" | "account" | "peer">): boolean {
+    this.#pruneReplyQuotes();
+    const candidates = this.#outboundKeys(input);
+    const matched: Array<{ at: number; keys: string[] }> = [];
+    for (const key of candidates) {
+      const entry = this.#replyQuotes.get(key);
+      if (entry && !matched.includes(entry)) matched.push(entry);
+    }
+    if (!matched.length) return false;
+    for (const entry of matched) {
+      for (const entryKey of entry.keys) this.#replyQuotes.delete(entryKey);
+    }
+    return true;
+  }
+
   #consumeReplyMode(input: Pick<HubOutboundInput, "sessionId" | "channel" | "account" | "peer">): "text" | "voice" | null {
     this.#pruneReplyModes();
     const candidates = this.#outboundKeys(input);
@@ -649,9 +697,11 @@ export class Hub {
     const policy = this.#policyFor(input.channel, input.account);
     // Agent 自主选择：默认文字；Agent 本轮调用 channels_hub_reply_mode 选择 voice 时才合成语音（失败回退文字）。
     const replyMode = this.#consumeReplyMode({ sessionId: input.sessionId, channel: input.channel, account: input.account, peer: input.peer });
+    const quoteRequested = this.#consumeReplyQuote({ sessionId: input.sessionId, channel: input.channel, account: input.account, peer: input.peer });
     const queuedImages = this.#consumeOutboundImages({ sessionId: input.sessionId, channel: input.channel, account: input.account, peer: input.peer });
+    const quotePlan = quoteRequested ? { quote: true as const } : {};
     const effectiveTtsMode = policy.ttsMode === "auto" ? (replyMode === "voice" ? "voice_only" : "off") : policy.ttsMode;
-    if (!text.trim()) return { text, ...(queuedImages.length ? { images: queuedImages } : {}) };
+    if (!text.trim()) return { text, ...(queuedImages.length ? { images: queuedImages } : {}), ...quotePlan };
     let imageError = "";
     // 长回复转图片：严格超过阈值（按 Unicode 字符数）时转成 PNG；成功则跳过 TTS，避免同时发长语音/长文本刷屏。
     // Agent 主动排队的图片与长回复分页合并（分页优先保留，合计不超过 16 张）。
@@ -672,6 +722,7 @@ export class Hub {
               text: policy.longReplyToImageKeepText ? text : "",
               images: [...images, ...queuedImages].slice(0, IMAGE_LIMIT_COUNT),
               imageApplied: true,
+              ...quotePlan,
             };
           }
         } catch (error: any) {
@@ -685,6 +736,7 @@ export class Hub {
       ...plan,
       ...(imageError ? { imageError } : {}),
       ...(queuedImages.length ? { images: queuedImages } : {}),
+      ...quotePlan,
     });
     if (effectiveTtsMode === "off") return failedPlan({ text });
     this.#stats.tts.requested += 1;

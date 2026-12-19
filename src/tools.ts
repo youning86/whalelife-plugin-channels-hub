@@ -147,6 +147,25 @@ export function registerTools(ctx: BaseContext, hub: Hub, options: ToolOptions =
     },
   });
   ctx.tools.register({
+    name: "channels_hub_quote_reply",
+    description: "让本条渠道回复引用/回复对方的原消息。默认情况下私聊直接发送、不引用原消息（群聊保持原有引用行为）；只有需要明确引用/回复对方刚发的消息时才调用本工具。只影响当前这一条回复，用后即消，10 分钟未消费自动失效。",
+    schema: { type: "object", properties: {}, additionalProperties: false },
+    danger: "safe",
+    async run(_args: any, session?: any) {
+      const { channel, account, peer, sessionId } = channelSession(session);
+      const policy = hub.policy(channel, account || undefined);
+      if (!policy.enabled) throw new Error("当前渠道已停用，无法设置引用回复");
+      hub.setReplyQuote({ sessionId, channel, account, peer });
+      return {
+        ok: true,
+        quote: true,
+        channel,
+        ...(peer ? { peer } : {}),
+        note: "本条回复将引用/回复对方的原消息。",
+      };
+    },
+  });
+  ctx.tools.register({
     name: "channels_hub_send_image",
     description: "把图片随本条渠道回复发送到当前会话（QQ/飞书/Telegram/Discord）。支持本地路径（绝对路径，或相对 omni 工作区的路径）或 http/https 图片 URL；仅接受 PNG/JPEG/WebP，单张 ≤4 MiB、单条回复最多 16 张且合计 ≤16 MiB。一次只传一张，可多次调用累积；图片在本条回复前发送，最终回复文本作为配文继续发送；发送后即消费，10 分钟未发送自动失效。",
     schema: {

@@ -4,7 +4,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ChannelChild } from "../shared/child-runtime.ts";
+import { ChannelChild, outgoingMessageFor } from "../shared/child-runtime.ts";
 import { HUB_EVENT_POLICY_CHANGED, type ChannelPolicy } from "../shared/contract.ts";
 import { fakeContext, fakeHub, PNG_1X1, policyFor } from "./helpers.ts";
 
@@ -290,4 +290,26 @@ test("prepareOutbound 调用父插件 TTS 策略，保留 voice 字段；父插�
   hub.prepareOutbound = async () => { throw new Error("TTS 炸了"); };
   const fallback = await child.prepareOutbound({ channel: "hub-qq", account: "123456", peer: "direct:100", sessionId: "s", text: "原回复", deliveryId: "d" } as any);
   assert.deepEqual(fallback, { text: "原回复" });
+});
+
+test("私聊默认去掉 replyTo 直接发送；显式 plan.quote=true 才保留引用；群聊保持原引用行为", async () => {
+  const base = {
+    channel: "hub-qq", account: "123456", peer: "direct:200", sessionId: "s", text: "好", deliveryId: "d", replyTo: "77",
+  };
+  const stripped = outgoingMessageFor(base as any, { text: "好" });
+  assert.equal("replyTo" in stripped, false, "私聊默认不引用");
+  assert.equal(stripped.text, "好");
+  assert.equal(stripped.deliveryId, "d", "其他字段保持不变");
+  const kept = outgoingMessageFor(base as any, { text: "好", quote: true });
+  assert.equal(kept.replyTo, "77", "Agent 显式要求引用时保留 replyTo");
+  const group = outgoingMessageFor({ ...base, peer: "group:999:200" } as any, { text: "好" });
+  assert.equal(group.replyTo, "77", "群聊保持原有引用行为");
+  const noReply = { ...base } as any;
+  delete noReply.replyTo;
+  assert.deepEqual(outgoingMessageFor(noReply, { text: "好" }), noReply);
+
+  const { hub, child } = await setup();
+  hub.prepareOutbound = async () => ({ text: "好", quote: true });
+  const plan = await child.prepareOutbound(base as any);
+  assert.equal(plan.quote, true, "prepareOutbound 透传父插件 quote 标记");
 });

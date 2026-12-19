@@ -52,6 +52,19 @@ export type DeliverResult =
   | { action: "dispatch"; result?: any; error?: string; reason?: undefined }
   | { action: "drop"; reason: string; error?: string; reasonDetail?: string };
 
+/**
+ * 私聊默认直接发送，不引用/回复用户原消息：仅当父插件计划里 Agent 显式请求 quote=true 时保留
+ * `message.replyTo`；群聊保持原有引用/回复行为不变。
+ */
+export function outgoingMessageFor(message: HostOutgoingMessage, plan?: HubOutboundPlan): HostOutgoingMessage {
+  const peer = typeof message?.peer === "string" ? message.peer : "";
+  if (!peer.startsWith("direct:")) return message;
+  if (plan?.quote === true) return message;
+  if (!message.replyTo) return message;
+  const { replyTo: _dropped, ...rest } = message;
+  return rest as HostOutgoingMessage;
+}
+
 const EVENTS_LIMIT = 30;
 const CONTROL = /[\u0000-\u001f\u007f]/;
 
@@ -294,6 +307,7 @@ export class ChannelChild {
         ...(plan.ttsError ? { ttsError: String(plan.ttsError).slice(0, 200) } : {}),
         ...(plan.imageApplied ? { imageApplied: true } : {}),
         ...(plan.imageError ? { imageError: String(plan.imageError).slice(0, 200) } : {}),
+        ...(plan.quote === true ? { quote: true } : {}),
       };
     } catch (error: any) {
       this.ctx.logger.warn("父插件出站处理失败，回退纯文本", { channel: this.channel, error: String(error?.message ?? error) });
