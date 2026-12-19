@@ -287,7 +287,7 @@ export type HubIngestResult =
       account: string;
       reason: HubDropReason;
       duplicate?: boolean;
-      /** 群聊未 @ 消息已进入历史环，仅作上下文。 */
+      /** 群聊未 @ 或暂时禁言期间不触发的消息已进入群历史缓存，仅作上下文。 */
       observed?: boolean;
     };
 

@@ -1172,7 +1172,7 @@ test("channels_hub_send_image 工具：本地路径/omni 工作区相对路径/U
   }
 });
 
-test("暂时禁言：管理员可禁言群 15 分钟（默认可配/可显式指定），期间普通消息与非 @ 管理员消息丢弃，管理员明确 @ 消息无视屏蔽放行，到期自动恢复", async () => {
+test("暂时禁言：管理员可禁言群 15 分钟（默认可配/可显式指定），期间普通消息与非 @ 管理员消息不触发但仍进群历史缓存，管理员明确 @ 消息无视屏蔽放行，到期自动恢复", async () => {
   let clock = NOW;
   const hub = new Hub({
     settings: settingsWith({
@@ -1204,46 +1204,44 @@ test("暂时禁言：管理员可禁言群 15 分钟（默认可配/可显式指
   assert.equal(status.mutes.length, 1);
   assert.equal(status.mutes[0].minutes, 15);
 
-  // 普通用户 @ 机器人、未 @ 群聊：全部直接丢弃（不进入 observe/主动插话/历史）
-  let r = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "m1", text: "@机器人 在吗", mentioned: true, atMentioned: true }));
-  assert.equal(r.action, "drop");
-  if (r.action === "drop") assert.equal(r.reason, "group_muted");
-  r = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "m2", text: "禁言期间闲聊", mentioned: false, atMentioned: false }));
-  assert.equal(r.action, "drop");
-  if (r.action === "drop") assert.equal(r.reason, "group_muted");
-  // 带媒体消息被丢弃，不签发 collect 票据、不下载附件
-  r = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "m4", text: "带图", hasMedia: true, mentioned: true, atMentioned: true }));
-  assert.equal(r.action, "drop");
-  if (r.action === "drop") assert.equal(r.reason, "group_muted");
+  const observedMuted = (value: any) => {
+    assert.equal(value.action, "drop");
+    assert.equal(value.reason, "group_muted");
+    assert.equal(value.observed, true, "暂时禁言消息应为 observed（不触发但进入群历史缓存），不是普通丢弃");
+  };
+  let r: any;
+  // 普通用户 @ 机器人、未 @ 群聊：不触发（不派发/不进入主动插话 Router），但正文仍正常记入群历史缓存
+  observedMuted(await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "m1", text: "@机器人 在吗", mentioned: true, atMentioned: true })));
+  observedMuted(await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "m2", text: "禁言期间闲聊", mentioned: false, atMentioned: false })));
+  // 带媒体消息不触发，不签发 collect 票据、不下载附件，但正文正常进历史缓存
+  observedMuted(await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "m4", text: "带图", hasMedia: true, mentioned: true, atMentioned: true })));
   // 其他群不受影响
   const otherGroup = await hub.ingest(event({ kind: "group", conversationId: "g2", senderId: "u1", messageId: "m3", text: "@机器人 别的群", mentioned: true, atMentioned: true }));
   assert.equal(otherGroup.action, "dispatch");
 
-  // 管理员未 @ 或 @ 其他群友（atMentioned=false）：按普通消息处理，仍被屏蔽
-  r = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "admin", messageId: "m5", text: "管理员普通消息", mentioned: false, atMentioned: false }));
-  assert.equal(r.action, "drop");
-  if (r.action === "drop") assert.equal(r.reason, "group_muted");
-  r = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "admin", messageId: "m5b", text: "@其他群友 你好", mentioned: false, atMentioned: false }));
-  assert.equal(r.action, "drop");
-  if (r.action === "drop") assert.equal(r.reason, "group_muted", "管理员 @ 其他群友（未 @ 机器人）当普通消息处理，仍被禁言屏蔽");
-  // 管理员明确 @ 机器人（atMentioned=true）：无视屏蔽，照常派发
+  // 管理员未 @ 或 @ 其他群友（atMentioned=false）：按普通消息处理，仍不触发，但正常进历史缓存
+  observedMuted(await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "admin", messageId: "m5", text: "管理员普通消息", mentioned: false, atMentioned: false })));
+  observedMuted(await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "admin", messageId: "m5b", text: "@其他群友 你好", mentioned: false, atMentioned: false })));
+  // 管理员明确 @ 机器人（atMentioned=true）：无视屏蔽，照常派发；此前禁言期间的消息应作为群历史上下文带出
   r = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "admin", messageId: "m6", text: "@机器人 在吗", mentioned: true, atMentioned: true }));
   assert.equal(r.action, "dispatch");
   if (r.action === "dispatch") {
     assert.equal(r.peer, "group:g1:admin");
-    assert.equal(r.historyApplied, false, "禁言期间普通用户消息没有进入群历史");
+    assert.equal(r.historyApplied, true, "禁言期间消息已进入群历史缓存，管理员 @ 触发时应带上最近群历史");
+    assert.match(r.message.text, /【群聊最近 5 条/);
+    assert.match(r.message.text, /禁言期间闲聊/);
+    assert.match(r.message.text, /管理员普通消息/);
+    assert.match(r.message.text, /@其他群友 你好/);
   }
-  // 管理员 @ 带媒体：collect 照常放行（见下一条票据测试），stats 只把普通禁言消息记为 group_muted
+  // 管理员 @ 带媒体：collect 照常放行（见下一条票据测试）；禁言消息未进入主动插话 Router、未提交媒体
   status = await hub.status();
-  assert.equal(status.stats.router.candidates, 0, "禁言群的未 @ 消息不进入主动插话 Router 评估");
+  assert.equal(status.stats.router.candidates, 0, "禁言群消息不进入主动插话 Router 评估");
   assert.equal(status.stats.router.triggered, 0);
   assert.equal(status.stats.media.submitted, 0);
 
-  // 距到期 1 秒时仍在禁言
+  // 距到期 1 秒时仍在禁言：不触发但继续进历史缓存
   clock = NOW + 15 * 60_000 - 1000;
-  r = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "m8", text: "@机器人 还在禁言", mentioned: true, atMentioned: true }));
-  assert.equal(r.action, "drop");
-  if (r.action === "drop") assert.equal(r.reason, "group_muted");
+  observedMuted(await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "m8", text: "@机器人 还在禁言", mentioned: true, atMentioned: true })));
   // 到期自动解除
   clock = NOW + 15 * 60_000 + 1;
   r = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "m9", text: "@机器人 恢复了吗", mentioned: true, atMentioned: true }));
@@ -1257,7 +1255,7 @@ test("暂时禁言：管理员可禁言群 15 分钟（默认可配/可显式指
   assert.equal(customHub.muteGroup({ channel: "qq", account: "acc", peer: "group:g1", by: "admin", minutes: 60 }).minutes, 60);
 });
 
-test("暂时禁言对 pending 媒体票据生效：禁言前 collect 的普通用户票据 submit 时丢弃，管理员明确 @ 的票据 submit 仍放行", async () => {
+test("暂时禁言对 pending 媒体票据生效：禁言前 collect 的普通用户票据 submit 时不触发但进缓存，管理员明确 @ 的票据 submit 仍放行", async () => {
   const hub = new Hub({ settings: settingsWith({ admins: ["admin"] }), now: () => NOW });
   const pending = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "p1", text: "@机器人 看图", hasMedia: true, mentioned: true, atMentioned: true }));
   assert.equal(pending.action, "collect");
@@ -1267,7 +1265,10 @@ test("暂时禁言对 pending 媒体票据生效：禁言前 collect 的普通�
   assert.equal(pending.action, "collect");
   const dropped = await hub.submit({ ticket: pending.ticket, attachments: [{ kind: "image", data: PNG_1X1, mime: "image/png", filename: "a.png" }] });
   assert.equal(dropped.action, "drop");
-  if (dropped.action === "drop") assert.equal(dropped.reason, "group_muted");
+  if (dropped.action === "drop") {
+    assert.equal(dropped.reason, "group_muted");
+    assert.equal(dropped.observed, true, "禁言期间 submit 的普通票据不触发，按已观察缓存处理");
+  }
   assert.equal(adminPending.action, "collect");
   const allowed = await hub.submit({ ticket: adminPending.ticket, attachments: [{ kind: "image", data: PNG_1X1, mime: "image/png", filename: "b.png" }] });
   assert.equal(allowed.action, "dispatch");

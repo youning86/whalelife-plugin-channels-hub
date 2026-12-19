@@ -147,7 +147,7 @@ export class Hub {
   #suppressQuotes = new Map<string, number>();
   /** Agent 通过 channels_hub_send_image 工具排队的本条回复出站图片（会话/会话对象键 → 条目）。 */
   #outboundImages = new Map<string, { images: HubOutboundImage[]; bytes: number; at: number; keys: string[] }>();
-  /** 群聊暂时禁言（渠道 + 账号 + 群会话 → 到期时间）：禁言期间该群所有入站消息直接丢弃，到期自动解除。 */
+  /** 群聊暂时禁言（渠道 + 账号 + 群会话 → 到期时间）：禁言期间该群消息默认不触发（仍正常记入群历史缓存），到期自动解除。 */
   #mutes = new Map<string, MuteEntry>();
   #adapters = new Map<string, HubAdapterView>();
   #knownAccounts = new Map<ChannelId, Set<string>>();
@@ -281,6 +281,12 @@ export class Hub {
     };
   }
 
+  /** 记录一条“不触发但已进入群历史缓存”的结果：observed=true，便于子插件区分已观察消息与真正丢弃。 */
+  #observedDrop(event: NormalizedEvent, reason: HubDropReason): HubIngestResult {
+    const result = this.#drop(event, reason);
+    return result.action === "drop" ? { ...result, observed: true } : result;
+  }
+
   /** 群历史按渠道+账号+群会话保存；成员独立会话只影响 peer，不把同一群里的其他人排除在上下文外。 */
   #historyKey(event: NormalizedEvent): string {
     return event.channel + "\0" + event.account + "\0group:" + event.conversationId;
@@ -390,13 +396,15 @@ export class Hub {
     this.#stats.total += 1;
     this.#noteAccount(event.channel, event.account);
     const policy = this.#policyFor(event.channel, event.account);
-    // 暂时禁言：禁言期间该群消息默认直接丢弃（不进历史、不进入主动插话 Router、不签发 collect 票据、不下载附件、不调用模型）；
-    // 但管理员明确 @ 机器人的消息无视屏蔽、照常放行（方便管理员随时与机器人对话/调整禁言）。
-    if (event.kind === "group" && this.#muteFor(event) && !this.#bypassesMute(event, policy)) {
-      return this.#drop(event, "group_muted");
-    }
     const decision = decide(event, policy);
     if (decision.action === "drop") return this.#drop(event, decision.reason);
+    // 暂时禁言：禁言期间该群消息默认「不触发」——不走限频、不进入主动插话 Router、不签发 collect 票据、
+    // 不下载附件、不调用模型；但和普通未触发群消息一样，正文仍正常记入群历史缓存条目，供之后管理员 @ 或到期恢复时作上下文。
+    // 唯一例外：管理员明确 @ 机器人的消息无视禁言，继续走正常派发流程（管理员 @ 其他群友/普通消息仍按普通消息不触发）。
+    if (event.kind === "group" && this.#muteFor(event) && !this.#bypassesMute(event, policy)) {
+      if (decision.text) this.#remember(event, decision.text);
+      return this.#observedDrop(event, "group_muted");
+    }
     if (decision.action === "observe") {
       // L2 Router：未 @ 的群消息先经触发/冷却/概率仲裁；未命中默认保持静默并只记入群历史。
       const routed = this.#router.evaluate(event, policy, decision.text);
@@ -494,11 +502,15 @@ export class Hub {
     if (ticket.expiresAt <= this.#now()) {
       return this.#drop(ticket.event, "expired");
     }
-    // 票据待提交期间群被暂时禁言：submit 时同样直接丢弃，不处理附件、不派发；
-    // 管理员明确 @ 机器人触发的媒体票据仍无视屏蔽放行。
+    // 票据待提交期间群被暂时禁言：submit 时同样不触发——不处理附件、不派发模型，正文仍记入群历史缓存；
+    // 管理员明确 @ 机器人触发的媒体票据仍无视禁言放行。
     if (ticket.event.kind === "group" && this.#muteFor(ticket.event)) {
       const policy = this.#policyFor(ticket.event.channel, ticket.event.account);
-      if (!this.#bypassesMute(ticket.event, policy)) return this.#drop(ticket.event, "group_muted");
+      if (!this.#bypassesMute(ticket.event, policy)) {
+        const clean = limitText(cleanInboundText(ticket.event.text), policy.maxTextChars);
+        if (clean) this.#remember(ticket.event, clean);
+        return this.#observedDrop(ticket.event, "group_muted");
+      }
     }
     const processed = await processAttachments(input.attachments, ticket.event.text, {
       settings: this.settings.media,
@@ -792,7 +804,7 @@ export class Hub {
   /**
    * 暂时禁言指定群聊/频道：按 渠道 + 账号 + 群会话 维度屏蔽一段时间（到期自动恢复）。
    * 只允许该渠道/账号策略 admins 列表里的管理员调用；默认时长取策略的 muteDefaultMinutes（默认 15 分钟），
-   * 也可通过 minutes 显式指定 1–1440 分钟。禁言期间管理员明确 @ 机器人的消息仍会放行。
+   * 也可通过 minutes 显式指定 1–1440 分钟。禁言期间消息不触发但仍记入群历史缓存；管理员明确 @ 机器人的消息无视禁言放行。
    */
   muteGroup(input: { channel: ChannelId; account?: string; peer?: string; minutes?: number; by?: string }): HubMuteView {
     if (!input || !CHANNEL_IDS.includes(input.channel)) throw Error("未知渠道");
