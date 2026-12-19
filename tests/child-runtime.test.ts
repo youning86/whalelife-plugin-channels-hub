@@ -292,7 +292,7 @@ test("prepareOutbound 调用父插件 TTS 策略，保留 voice 字段；父插�
   assert.deepEqual(fallback, { text: "原回复" });
 });
 
-test("私聊默认去掉 replyTo；群聊未标记 quote=false（即 @ 触发）保留引用，quote=false 直发，显式 plan.quote=true 保留引用", async () => {
+test("私聊默认去掉 replyTo；群聊未标记 quote=false（@ 触发且 quoteOnMention 开启）保留引用，quote=false 直发，显式 plan.quote=true 保留引用", async () => {
   const base = {
     channel: "hub-qq", account: "123456", peer: "direct:200", sessionId: "s", text: "好", deliveryId: "d", replyTo: "77",
   };

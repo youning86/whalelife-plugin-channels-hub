@@ -148,7 +148,7 @@ export function registerTools(ctx: BaseContext, hub: Hub, options: ToolOptions =
   });
   ctx.tools.register({
     name: "channels_hub_quote_reply",
-    description: "让本条渠道回复引用/回复对方的原消息。默认情况下只有群聊中明确 @ 机器人触发的消息会固定引用原消息；私聊、群聊中回复机器人/称呼机器人/未 @ 消息触发的回复以及主动插话都直接发送、不引用。只有需要让这些默认不引用的回复明确引用/回复某条原消息时才调用本工具。只影响当前这一条回复，用后即消，10 分钟未消费自动失效。",
+    description: "让本条渠道回复引用/回复对方的原消息。默认情况下只有群聊中明确 @ 机器人触发、且当前渠道/账号策略勾选了「群聊被 @ 时引用原消息」（quoteOnMention=true）时才固定引用原消息；私聊、回复机器人/称呼机器人/未 @ 消息触发、关闭 quoteOnMention 的 @ 触发以及主动插话都直接发送、不引用。只有需要让这些默认不引用的回复明确引用/回复某条原消息时才调用本工具。只影响当前这一条回复，用后即消，10 分钟未消费自动失效。",
     schema: { type: "object", properties: {}, additionalProperties: false },
     danger: "safe",
     async run(_args: any, session?: any) {

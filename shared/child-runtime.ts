@@ -56,7 +56,7 @@ export type DeliverResult =
  * 引用回复过滤：
  *   - plan.quote=false（群聊非 @ 触发/主动插话）= 明确不引用，私聊/群聊都去掉 replyTo 直发；
  *   - plan.quote=true（Agent 显式调用 channels_hub_quote_reply）= 保留引用；
- *   - 默认：私聊直接发送去掉 replyTo；群聊保留 replyTo（父插件只对群聊 @ 触发不标记 quote=false）。
+ *   - 默认：私聊直接发送去掉 replyTo；群聊保留 replyTo（父插件只对群聊 @ 触发且 quoteOnMention=true 时不标记 quote=false）。
  */
 export function outgoingMessageFor(message: HostOutgoingMessage, plan?: HubOutboundPlan): HostOutgoingMessage {
   if (!message.replyTo) return message;

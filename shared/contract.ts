@@ -68,6 +68,8 @@ export type ChannelPolicy = {
   group: boolean;
   /** 群聊只有被 @ 机器人的消息才派发给模型；未 @ 的消息只进父插件的群历史环。 */
   groupRequireMention: boolean;
+  /** 群聊明确 @ 机器人触发的回复是否默认引用（@）原消息；false 时默认直发不引用，仅 Agent 显式请求引用才引用。 */
+  quoteOnMention: boolean;
   /** 群聊会话归属：每位成员独立会话，还是整群共用一个会话。 */
   groupSession: GroupSession;
   /** 直接回传给宿主渠道适配器的权限档位。 */

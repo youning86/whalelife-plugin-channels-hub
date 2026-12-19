@@ -20,7 +20,7 @@
   - **出站 TTS**：父插件按渠道 `ttsMode` 调用 omni「说」合成语音（omni 未启用/不可用时自动回退文本）；默认 `ttsMode="auto"` 由 Agent 每轮通过 `channels_hub_reply_mode` 工具自主选择文字或语音（未调用默认文字；语音合成失败自动回退文字），也支持固定 `off` / `voice_only` / `voice_and_text`；`zonos` / `voice` 旧插件已被 omni 上位替代，不再接入；
   - **Agent 主动发送图片**：新增工具 `channels_hub_send_image`，Agent 在本轮回复前附上图片路径（绝对路径，或相对 omni 工作区的路径；支持 PNG/JPEG/WebP，单张 ≤4 MiB、单条回复最多 16 张且合计 ≤16 MiB）或 http/https 图片地址，图片会在文字回复前随本条回复发送，失败/超限不会排队；不负责图片来源或图库管理；
   - **暂时禁言（`channels_hub_mute`）**：管理员在群里明确 @ 机器人要求「闭嘴 / 安静 / 别说话 / 暂停本群」时，Agent 调用该工具把当前群聊/频道暂时屏蔽；默认时长取渠道/账号策略的 `muteDefaultMinutes`（默认 **15 分钟**，可在设置页调整为 1–1440 分钟），也可在工具 `minutes` 参数临时指定 1–1440 分钟。禁言按「渠道 + 账号 + 群会话」维度生效，期间该群消息默认**不触发**（返回 `group_muted` 且 `observed: true`：不回复、不调用模型、不触发主动插话 Router、不下载附件、不处理媒体；已签发未提交的媒体票据 submit 时同样不触发），但和普通未触发群消息一样**正文仍正常记入群历史缓存条目**，后续管理员 @ 机器人或到期恢复时会作为最近群历史上下文带出；**唯一例外是管理员明确 @ 机器人的消息无视屏蔽照常放行**（管理员 @ 其他群友、管理员普通消息、非管理员 @ 都按普通消息处理，仍不触发）；只有策略 `admins` 里的管理员能调用；到期自动恢复；`Hub.status().mutes` 暴露当前生效的禁言列表；
-  - **默认引用策略：只有群聊里明确 @ 机器人的触发消息才固定引用原消息**：宿主会自动把入站消息 ID 作为 `replyTo` 传给适配器；私聊（`direct:`）默认直接发送并去掉该引用；群聊中只有明确 @ 机器人触发（平台 @ 实体/标记/手打 @ 机器人名，`atMentioned=true`）的消息保留引用，因回复机器人消息、开头称呼机器人名或未 @ 全量消息触发的回复都默认直发不引用；群聊 **L2 Router 主动插话** 同样默认直发不引用。父插件对这些默认直发的群聊回复在派发时打上一次性 `plan.quote=false`（QQ/QQ 官方机器人/钉钉/KOOK/飞书/Telegram/Discord 统一在 `outgoingMessageFor` 处理）；只有 Agent 需要明确引用/回复某条原消息时调用 `channels_hub_quote_reply`，显式 `plan.quote=true` 才保留引用（优先级最高；一次性，10 分钟未消费自动过期）；
+  - **默认引用策略由策略复选框「群聊被 @ 时引用原消息」（`quoteOnMention`，默认勾选）决定**：宿主会自动把入站消息 ID 作为 `replyTo` 传给适配器；私聊（`direct:`）默认直接发送并去掉该引用；群聊中只有明确 @ 机器人触发（平台 @ 实体/标记/手打 @ 机器人名，`atMentioned=true`）**且 `quoteOnMention=true`** 的消息默认保留引用（引用/@ 原消息）；取消该复选框后，@ 触发的回复也默认直发不引用。无论开关如何，回复机器人消息、开头称呼机器人名、未 @ 全量消息触发的回复，以及群聊 **L2 Router 主动插话** 都默认直发不引用。父插件对这些默认直发的群聊回复在派发时打上一次性 `plan.quote=false`（QQ/QQ 官方机器人/钉钉/KOOK/飞书/Telegram/Discord 统一在 `outgoingMessageFor` 处理）；只有 Agent 需要明确引用/回复某条原消息时调用 `channels_hub_quote_reply`，显式 `plan.quote=true` 才保留引用（优先级最高，不受复选框影响；一次性，10 分钟未消费自动过期）；
   - **长回复转图片（防刷屏）**：出站前若回复字符数严格超过 `longReplyToImageThreshold` 且渠道开启 `longReplyToImage`，父插件用内置纯 Node 渲染器把回复排成白底长图 PNG（自动换行、Markdown 轻量降噪、超高自动分页），子插件按平台发送图片；可配置只发图片或同时发送文字版；渲染失败自动回退普通文本/TTS 流程；与 Agent 主动排队的图片合并（合计不超过 16 张，自动分页优先保留）；
   - 总览页与只读状态工具。
 - **子插件** 只做各自平台的协议收发与原始内容归一化：
@@ -128,7 +128,7 @@ WhaleLife 主干：人格、记忆、会话、模型、工具、回复
   └─ 未安装 omni TTS → 返回 { text, ttsError }
   │  HubOutboundPlan
   ▼
-子插件按返回计划发送（顺序：语音 → 图片 → 文字；先经 outgoingMessageFor 处理：私聊默认移除 replyTo 直接发送；群聊只有 @ 触发的消息默认保留 replyTo，非 @ 触发与主动插话由父插件标记 quote=false 移除 replyTo；Agent 显式 quote=true 时任何场景都保留引用；首条承载 replyTo 引用）：
+子插件按返回计划发送（顺序：语音 → 图片 → 文字；先经 outgoingMessageFor 处理：私聊默认移除 replyTo 直接发送；群聊只有 @ 触发且策略 `quoteOnMention=true` 的消息默认保留 replyTo，非 @ 触发、关闭 quoteOnMention 的 @ 触发与主动插话由父插件标记 quote=false 移除 replyTo；Agent 显式 quote=true 时任何场景都保留引用；首条承载 replyTo 引用）：
   - QQ：voice → OneBot record 段（base64://）；image → image 段（base64://）；text → 切分后 send_private_msg / send_group_msg
   - 飞书：voice → 上传音频文件并发 file 消息；image → `/open-apis/im/v1/images` 上传后发 image 消息；text → 3000 字切分的 text 消息
   - Telegram：voice → sendAudio（multipart）；image → sendPhoto（multipart，首张带 reply_to_message_id）；text → 4000 字切分 sendMessage
@@ -225,6 +225,7 @@ whalelife-plugin-channels-hub/
 | `enabled` | `true` | 父插件层面的总开关；关闭后 `ingest` 一律返回 `channel_disabled`，子插件适配器 permission 降为 `off` |
 | `direct` / `group` | `true` | 是否接收单聊 / 群聊（频道）消息 |
 | `groupRequireMention` | `true` | 群聊只有 @ 机器人的消息才算触发；未 @ 的消息仅进入父插件的群历史环 |
+| `quoteOnMention` | `true` | 设置页复选框「群聊被 @ 时引用原消息」：勾选（默认）时群聊明确 @ 机器人触发的回复默认引用（@）那条原消息；取消时 @ 触发的回复也默认直发不引用。不影响回复/称呼/未 @ 触发、主动插话与私聊（始终默认不引用）；Agent 调用 `channels_hub_quote_reply` 仍可显式要求引用 |
 | `groupSession` | `"member"` | `member`：每位成员独立会话（peer `group:<群>:<发送者>`）；`group`：整群共用一个会话（peer `group:<群>`）。兼容别名 `peerMode`（`member`/`per_member`/`shared`/`group` 等，见下方术语对照） |
 | `permission` | `"ask"` | 直接作为宿主渠道适配器的 `permission`：`off` / `ask` / `full` |
 | `persona` | `"active"` | 消息路由人格：`active` 跟随宿主当前 Web 人格；也可填宿主中存在的人格 ID（如 `whale`、`persona_xxx`），保存时校验存在性 |
@@ -290,7 +291,7 @@ whalelife-plugin-channels-hub/
 - 仅对 `group` 且 `groupRequireMention=true` 的未 @ 消息生效；单聊、已 @ 消息及关闭 @ 要求的群聊按原规则直接派发。
 - 未 @ 消息带媒体时同样先走两阶段：Router 命中后返回 `collect`，附件物化并 `submit` 后才派发；未命中不下载媒体。
 - Router 状态只保存在内存中（插件重启/重载后清零），与去重、限频、群历史一致；统计通过 `hub.status().stats.router` 暴露（`candidates`、`triggered`、`muted`、`mutedBy`），设置页总览显示主动插话次数。
-- **群聊默认引用规则（仅 @ 触发固定引用）**：子插件在 `HubInboundEvent.atMentioned` 区分「明确 @ 机器人触发」与「回复机器人/开头称呼/未 @ 全量消息」；父插件仅在群聊且 `atMentioned=true` 时保留默认引用，其余群聊触发（含主动插话）在派发时标记一次性禁引用，回复经 `prepareOutbound` 带上 `quote=false`，各子插件通过 `outgoingMessageFor` 去掉 `replyTo` 直接发送；旧子插件未提供 `atMentioned` 时按 `mentioned=true` 兼容为 @ 触发。若 Agent 明确调用 `channels_hub_quote_reply`，显式 `quote=true` 优先，任何场景都保留引用。
+- **群聊默认引用规则（@ 触发 + `quoteOnMention` 复选框）**：子插件在 `HubInboundEvent.atMentioned` 区分「明确 @ 机器人触发」与「回复机器人/开头称呼/未 @ 全量消息」；父插件仅在群聊、`atMentioned=true` 且当前渠道/账号策略的 `quoteOnMention` 为 `true`（设置页复选框「群聊被 @ 时引用原消息」，默认勾选）时保留默认引用。取消复选框后，@ 触发的回复也和其他群聊触发（含主动插话）一样在派发时标记一次性禁引用，回复经 `prepareOutbound` 带上 `quote=false`，各子插件通过 `outgoingMessageFor` 去掉 `replyTo` 直接发送；旧子插件未提供 `atMentioned` 时按 `mentioned=true` 兼容为 @ 触发。若 Agent 明确调用 `channels_hub_quote_reply`，显式 `quote=true` 优先，任何场景（含关闭复选框与主动插话）都保留引用。
 - 当前阶段是平台无关的规则/间隔/冷却/概率 Router，不调用 Embedding/SLM，不改变宿主已注册适配器的人格绑定。
 
 ### 多账号与人格路由
@@ -584,15 +585,15 @@ whalelife-plugin-channels-hub/
 
 ```bash
 npm run check        # tsc --noEmit（需要本地 devDependencies：@types/node、typescript）
-npm test             # 174 项单元测试：父插件策略/账号覆盖/渠道级即时开关/长回复转图片/文字转 PNG 渲染/omni 音频与文件视频处理/媒体缓存回退/人格路由/L2主动插话 Router/Hub/媒体/入站清洗/引用与触发/撤回清理/可观测性统计/子运行时/页面（含左侧竖排标签与渠道隐藏） + 七个子插件多账号配置、渠道开关、协议、附件、图片出站、视频下载与 TTS 计划
+npm test             # 175 项单元测试：父插件策略/账号覆盖/渠道级即时开关/长回复转图片/文字转 PNG 渲染/omni 音频与文件视频处理/媒体缓存回退/人格路由/L2主动插话 Router/Hub/媒体/入站清洗/引用与触发/撤回清理/可观测性统计/子运行时/页面（含左侧竖排标签与渠道隐藏） + 七个子插件多账号配置、渠道开关、协议、附件、图片出站、视频下载与 TTS 计划
 npm run test:linux   # 构建 Dockerfile.test（node:24-alpine）并在容器内跑同一套单元测试
 npm run test:docker  # 真实 WhaleLife Linux 镜像端到端测试（父插件 + QQ 子插件 + 假 omni 听说读写可选服务）
 ```
 
 当前环境实测结果：
 
-- Windows Node 24.19：`npm run check` 通过；`npm test` **174/174 通过**。
-- Linux `node:24-alpine`：`npm run test:linux` **174/174 通过**。
+- Windows Node 24.19：`npm run check` 通过；`npm test` **175/175 通过**。
+- Linux `node:24-alpine`：`npm run test:linux` **175/175 通过**。
 - 真实 WhaleLife 镜像（`docker.lan/whalelife:latest`，0.1.25）：`npm run test:docker` 通过，验证了：
   - 父插件 `channels-hub`、子插件 `channels-hub/qq`、假 `omni`（听说读写）可选服务插件同时 `active`；
   - 子插件通过纯数据 RPC 调用父插件 `channels-hub` 服务（`policy` / `ingest` / `submit` / `prepareOutbound` / `reportAdapter`）；
