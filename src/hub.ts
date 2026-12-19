@@ -23,6 +23,7 @@ import {
   type HubImage,
   type HubInboundEvent,
   type HubIngestResult,
+  type HubMuteView,
   type HubOutboundImage,
   type HubOutboundInput,
   type HubOutboundPlan,
@@ -34,7 +35,7 @@ import {
 } from "../shared/contract.ts";
 import { ATTACHMENT_LIMIT_COUNT, AUDIO_LIMIT_BYTES, IMAGE_LIMIT_BYTES, IMAGE_LIMIT_COUNT, IMAGE_TOTAL_LIMIT_BYTES } from "../shared/media.ts";
 import { sanitizeAccountId } from "../shared/accounts.ts";
-import { cleanInboundText, formatQuoteBlock, safePreview, stripSourceLabels, truncateText } from "../shared/text.ts";
+import { cleanInboundText, formatQuoteBlock, parsePeer, safePreview, stripSourceLabels, truncateText } from "../shared/text.ts";
 import {
   clonePolicy,
   cloneSettings,
@@ -72,6 +73,15 @@ type Ticket = {
   policy: ChannelPolicy;
   expiresAt: number;
   activeInterject?: boolean;
+};
+
+type MuteEntry = {
+  channel: ChannelId;
+  account: string;
+  conversationId: string;
+  minutes: number;
+  startedAt: number;
+  until: number;
 };
 
 const SEEN_LIMIT = 5000;
@@ -137,6 +147,8 @@ export class Hub {
   #suppressQuotes = new Map<string, number>();
   /** Agent 通过 channels_hub_send_image 工具排队的本条回复出站图片（会话/会话对象键 → 条目）。 */
   #outboundImages = new Map<string, { images: HubOutboundImage[]; bytes: number; at: number; keys: string[] }>();
+  /** 群聊暂时禁言（渠道 + 账号 + 群会话 → 到期时间）：禁言期间该群所有入站消息直接丢弃，到期自动解除。 */
+  #mutes = new Map<string, MuteEntry>();
   #adapters = new Map<string, HubAdapterView>();
   #knownAccounts = new Map<ChannelId, Set<string>>();
   #seen = new Map<string, number>();
@@ -378,6 +390,11 @@ export class Hub {
     this.#stats.total += 1;
     this.#noteAccount(event.channel, event.account);
     const policy = this.#policyFor(event.channel, event.account);
+    // 暂时禁言：禁言期间该群消息默认直接丢弃（不进历史、不进入主动插话 Router、不签发 collect 票据、不下载附件、不调用模型）；
+    // 但管理员明确 @ 机器人的消息无视屏蔽、照常放行（方便管理员随时与机器人对话/调整禁言）。
+    if (event.kind === "group" && this.#muteFor(event) && !this.#bypassesMute(event, policy)) {
+      return this.#drop(event, "group_muted");
+    }
     const decision = decide(event, policy);
     if (decision.action === "drop") return this.#drop(event, decision.reason);
     if (decision.action === "observe") {
@@ -476,6 +493,12 @@ export class Hub {
     this.#tickets.delete(ticketId);
     if (ticket.expiresAt <= this.#now()) {
       return this.#drop(ticket.event, "expired");
+    }
+    // 票据待提交期间群被暂时禁言：submit 时同样直接丢弃，不处理附件、不派发；
+    // 管理员明确 @ 机器人触发的媒体票据仍无视屏蔽放行。
+    if (ticket.event.kind === "group" && this.#muteFor(ticket.event)) {
+      const policy = this.#policyFor(ticket.event.channel, ticket.event.account);
+      if (!this.#bypassesMute(ticket.event, policy)) return this.#drop(ticket.event, "group_muted");
     }
     const processed = await processAttachments(input.attachments, ticket.event.text, {
       settings: this.settings.media,
@@ -729,6 +752,77 @@ export class Hub {
     return merged;
   }
 
+  #muteKey(channel: ChannelId, account: string, conversationId: string): string {
+    return channel + "\0" + account + "\0" + conversationId;
+  }
+
+  #pruneMutes(): void {
+    const now = this.#now();
+    for (const [key, entry] of this.#mutes) {
+      if (entry.until <= now) this.#mutes.delete(key);
+    }
+    if (this.#mutes.size > 5000) {
+      const oldest = [...this.#mutes.entries()].sort((a, b) => a[1].until - b[1].until);
+      for (const [key] of oldest.slice(0, oldest.length - 2500)) this.#mutes.delete(key);
+    }
+  }
+
+  #muteFor(event: Pick<NormalizedEvent, "channel" | "account" | "conversationId">): MuteEntry | undefined {
+    this.#pruneMutes();
+    return this.#mutes.get(this.#muteKey(event.channel, event.account, event.conversationId));
+  }
+
+  /** 管理员明确 @ 机器人的消息无视群聊暂时禁言（回复/称呼机器人、普通群消息、非管理员仍被屏蔽）。 */
+  #bypassesMute(event: Pick<NormalizedEvent, "kind" | "atMentioned" | "senderId">, policy: ChannelPolicy): boolean {
+    return event.kind === "group" && event.atMentioned === true && policy.admins.includes(event.senderId);
+  }
+
+  #muteView(entry: MuteEntry, now: number): HubMuteView {
+    return {
+      channel: entry.channel,
+      account: entry.account,
+      conversationId: entry.conversationId,
+      minutes: entry.minutes,
+      startedAt: new Date(entry.startedAt).toISOString(),
+      until: new Date(entry.until).toISOString(),
+      remainingSeconds: Math.max(0, Math.ceil((entry.until - now) / 1000)),
+    };
+  }
+
+  /**
+   * 暂时禁言指定群聊/频道：按 渠道 + 账号 + 群会话 维度屏蔽一段时间（到期自动恢复）。
+   * 只允许该渠道/账号策略 admins 列表里的管理员调用；默认时长取策略的 muteDefaultMinutes（默认 15 分钟），
+   * 也可通过 minutes 显式指定 1–1440 分钟。禁言期间管理员明确 @ 机器人的消息仍会放行。
+   */
+  muteGroup(input: { channel: ChannelId; account?: string; peer?: string; minutes?: number; by?: string }): HubMuteView {
+    if (!input || !CHANNEL_IDS.includes(input.channel)) throw Error("未知渠道");
+    const target = parsePeer(typeof input.peer === "string" ? input.peer : "");
+    if (!target || target.kind !== "group") throw Error("暂时禁言只支持群聊/频道会话");
+    const account = typeof input.account === "string" ? input.account.trim().slice(0, 200) : "";
+    if (/[\u0000-\u001f\u007f]/.test(account)) throw Error("账号无效");
+    const policy = this.#policyFor(input.channel, account || undefined);
+    const by = typeof input.by === "string" ? input.by.trim().slice(0, 200) : "";
+    if (!by || !policy.admins.includes(by)) throw Error("只有管理员可以暂时禁言本群");
+    let minutes = policy.muteDefaultMinutes;
+    if (input.minutes !== undefined) {
+      const value = Number(input.minutes);
+      if (!Number.isInteger(value) || value < 1 || value > 1440) throw Error("禁言时长必须是 1–1440 的整数（分钟）");
+      minutes = value;
+    }
+    this.#pruneMutes();
+    const now = this.#now();
+    const entry: MuteEntry = {
+      channel: input.channel,
+      account,
+      conversationId: target.conversationId,
+      minutes,
+      startedAt: now,
+      until: now + minutes * 60_000,
+    };
+    this.#mutes.set(this.#muteKey(entry.channel, entry.account, entry.conversationId), entry);
+    return this.#muteView(entry, now);
+  }
+
   async prepareOutbound(input: HubOutboundInput): Promise<HubOutboundPlan> {
     const text = stripSourceLabels(typeof input?.text === "string" ? input.text : "");
     if (!CHANNEL_IDS.includes(input?.channel)) return { text };
@@ -909,6 +1003,11 @@ export class Hub {
     const adapters = [...this.#adapters.values()]
       .sort((a, b) => CHANNEL_IDS.indexOf(a.channel) - CHANNEL_IDS.indexOf(b.channel) || a.adapterId.localeCompare(b.adapterId) || a.account.localeCompare(b.account))
       .map((item) => ({ ...item }));
+    this.#pruneMutes();
+    const now = this.#now();
+    const mutes = [...this.#mutes.values()]
+      .map((entry) => this.#muteView(entry, now))
+      .sort((a, b) => a.channel.localeCompare(b.channel) || a.account.localeCompare(b.account) || a.conversationId.localeCompare(b.conversationId));
     return {
       policies,
       accountPolicies,
@@ -927,6 +1026,7 @@ export class Hub {
         router: this.#router.stats(),
       },
       recent: this.#recent.map((item) => ({ ...item })),
+      mutes,
     };
   }
 

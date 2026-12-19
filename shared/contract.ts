@@ -99,6 +99,8 @@ export type ChannelPolicy = {
   /** 每个发送者在一个窗口内最多触发多少轮；0 表示不限频。 */
   rateLimitWindowSec: number;
   rateLimitMax: number;
+  /** 暂时禁言默认时长（分钟，1–1440，默认 15）：管理员在群里 @ 机器人要求闭嘴时，channels_hub_mute 未显式指定 minutes 则用该值。 */
+  muteDefaultMinutes: number;
   /** 消息渠道 L2 Router：群聊未 @ 消息的主动插话（默认关闭，按渠道/账号策略启用）。 */
   activeInterjectEnabled: boolean;
   /** 通过消息条数/冷却闸门后，主动插话的触发概率（1–100%）。 */
@@ -250,6 +252,7 @@ export type HubDropReason =
   | "group_denied"
   | "user_not_allowed"
   | "group_not_allowed"
+  | "group_muted"
   | "ignored_prefix"
   | "blocked_keyword"
   | "not_mentioned"
@@ -398,6 +401,21 @@ export type HubAdapterView = {
   updatedAt: string;
 };
 
+/** 当前生效的群聊暂时禁言条目（父插件按渠道 + 账号 + 群会话维度记录，到期自动失效）。 */
+export type HubMuteView = {
+  channel: ChannelId;
+  account: string;
+  conversationId: string;
+  /** 本次禁言时长（分钟）。 */
+  minutes: number;
+  /** 禁言开始时间（ISO 8601）。 */
+  startedAt: string;
+  /** 到期自动解除时间（ISO 8601）。 */
+  until: string;
+  /** 距到期剩余秒数（向上取整，最小 0）。 */
+  remainingSeconds: number;
+};
+
 export type HubStatus = {
   policies: Record<ChannelId, ChannelPolicy>;
   /** 已显式配置的账号级策略覆盖（渠道 → 账号 ID → 策略）。 */
@@ -408,6 +426,8 @@ export type HubStatus = {
   adapters: HubAdapterView[];
   stats: HubStats;
   recent: HubRecentEvent[];
+  /** 当前仍在生效的群聊暂时禁言列表（已过期的自动清理）。 */
+  mutes: HubMuteView[];
 };
 
 /** 父插件通过 ctx.provide("channels-hub", ...) 暴露的纯数据服务。 */

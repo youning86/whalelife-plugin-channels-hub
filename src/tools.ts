@@ -166,6 +166,44 @@ export function registerTools(ctx: BaseContext, hub: Hub, options: ToolOptions =
     },
   });
   ctx.tools.register({
+    name: "channels_hub_mute",
+    description: "暂时禁言当前群聊/频道：把本群屏蔽一段时间（默认使用当前渠道/账号策略里的「暂时禁言默认时长」，默认 15 分钟；也可在 minutes 参数临时指定 1–1440 分钟）。当管理员在本群明确 @ 机器人要求「闭嘴 / 安静 / 别说话 / 暂停本群」时，应立即调用本工具禁言当前群，随后可简短确认已禁言。禁言期间本群消息默认全部直接丢弃：不回复、不进群历史、不下载附件、不触发主动插话；唯一例外是管理员明确 @ 机器人的消息仍会照常放行。仅管理员可调用，非管理员调用会被拒绝；到期自动恢复，无需再次调用。",
+    schema: {
+      type: "object",
+      properties: {
+        minutes: {
+          type: "integer",
+          minimum: 1,
+          maximum: 1440,
+          description: "可选：禁言时长（分钟，1–1440 的整数）；不填则使用当前渠道/账号策略里的暂时禁言默认时长（默认 15 分钟）",
+        },
+      },
+      additionalProperties: false,
+    },
+    danger: "safe",
+    async run(args: any, session?: any) {
+      const { channel, account, peer } = channelSession(session);
+      const sender = typeof session?.sender === "string" ? session.sender.trim().slice(0, 200) : "";
+      let minutes: number | undefined;
+      if (args?.minutes !== undefined && args?.minutes !== null && args?.minutes !== "") {
+        const value = Number(args.minutes);
+        if (!Number.isInteger(value) || value < 1 || value > 1440) throw new Error("minutes 必须是 1–1440 的整数（分钟）");
+        minutes = value;
+      }
+      const muted = hub.muteGroup({
+        channel, account, peer,
+        ...(minutes !== undefined ? { minutes } : {}),
+        by: sender,
+      });
+      return {
+        ok: true,
+        muted: true,
+        ...muted,
+        note: "本群已暂时禁言 " + muted.minutes + " 分钟（到期自动恢复）；禁言期间本群消息默认全部丢弃，但管理员明确 @ 机器人的消息仍会放行。",
+      };
+    },
+  });
+  ctx.tools.register({
     name: "channels_hub_send_image",
     description: "把图片随本条渠道回复发送到当前会话（QQ/QQ 官方机器人/钉钉/KOOK/飞书/Telegram/Discord）。支持本地路径（绝对路径，或相对 omni 工作区的路径）或 http/https 图片 URL；仅接受 PNG/JPEG/WebP，单张 ≤4 MiB、单条回复最多 16 张且合计 ≤16 MiB。一次只传一张，可多次调用累积；图片在本条回复前发送，最终回复文本作为配文继续发送；发送后即消费，10 分钟未发送自动失效。",
     schema: {

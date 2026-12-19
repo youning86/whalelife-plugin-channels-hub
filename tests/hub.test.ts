@@ -1172,6 +1172,140 @@ test("channels_hub_send_image 工具：本地路径/omni 工作区相对路径/U
   }
 });
 
+test("暂时禁言：管理员可禁言群 15 分钟（默认可配/可显式指定），期间普通消息与非 @ 管理员消息丢弃，管理员明确 @ 消息无视屏蔽放行，到期自动恢复", async () => {
+  let clock = NOW;
+  const hub = new Hub({
+    settings: settingsWith({
+      admins: ["admin"],
+      muteDefaultMinutes: 15,
+      activeInterjectEnabled: true,
+      activeInterjectChance: 100,
+      activeInterjectMinMessages: 0,
+      activeInterjectCooldownSec: 0,
+      activeInterjectUserCooldownSec: 0,
+    }),
+    now: () => clock,
+    random: () => 0,
+  });
+  // 只有管理员能调用；只支持群聊；时长必须是 1–1440 的整数
+  assert.throws(() => hub.muteGroup({ channel: "qq", account: "acc", peer: "group:g1:u1", by: "u1" }), /只有管理员/);
+  assert.throws(() => hub.muteGroup({ channel: "qq", account: "acc", peer: "group:g1:u1" }), /只有管理员/);
+  assert.throws(() => hub.muteGroup({ channel: "qq", account: "acc", peer: "direct:u1", by: "admin" }), /只支持群聊/);
+  assert.throws(() => hub.muteGroup({ channel: "qq", account: "acc", peer: "group:g1:u1", by: "admin", minutes: 0 }), /1–1440/);
+  assert.throws(() => hub.muteGroup({ channel: "qq", account: "acc", peer: "group:g1:u1", by: "admin", minutes: 1.5 }), /1–1440/);
+
+  // 默认禁言 15 分钟
+  const mute = hub.muteGroup({ channel: "qq", account: "acc", peer: "group:g1:u1", by: "admin" });
+  assert.equal(mute.minutes, 15);
+  assert.equal(mute.conversationId, "g1");
+  assert.equal(Date.parse(mute.until) - Date.parse(mute.startedAt), 15 * 60_000);
+  assert.equal(mute.remainingSeconds, 900);
+  let status = await hub.status();
+  assert.equal(status.mutes.length, 1);
+  assert.equal(status.mutes[0].minutes, 15);
+
+  // 普通用户 @ 机器人、未 @ 群聊：全部直接丢弃（不进入 observe/主动插话/历史）
+  let r = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "m1", text: "@机器人 在吗", mentioned: true, atMentioned: true }));
+  assert.equal(r.action, "drop");
+  if (r.action === "drop") assert.equal(r.reason, "group_muted");
+  r = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "m2", text: "禁言期间闲聊", mentioned: false, atMentioned: false }));
+  assert.equal(r.action, "drop");
+  if (r.action === "drop") assert.equal(r.reason, "group_muted");
+  // 带媒体消息被丢弃，不签发 collect 票据、不下载附件
+  r = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "m4", text: "带图", hasMedia: true, mentioned: true, atMentioned: true }));
+  assert.equal(r.action, "drop");
+  if (r.action === "drop") assert.equal(r.reason, "group_muted");
+  // 其他群不受影响
+  const otherGroup = await hub.ingest(event({ kind: "group", conversationId: "g2", senderId: "u1", messageId: "m3", text: "@机器人 别的群", mentioned: true, atMentioned: true }));
+  assert.equal(otherGroup.action, "dispatch");
+
+  // 管理员未 @ 或 @ 其他群友（atMentioned=false）：按普通消息处理，仍被屏蔽
+  r = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "admin", messageId: "m5", text: "管理员普通消息", mentioned: false, atMentioned: false }));
+  assert.equal(r.action, "drop");
+  if (r.action === "drop") assert.equal(r.reason, "group_muted");
+  r = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "admin", messageId: "m5b", text: "@其他群友 你好", mentioned: false, atMentioned: false }));
+  assert.equal(r.action, "drop");
+  if (r.action === "drop") assert.equal(r.reason, "group_muted", "管理员 @ 其他群友（未 @ 机器人）当普通消息处理，仍被禁言屏蔽");
+  // 管理员明确 @ 机器人（atMentioned=true）：无视屏蔽，照常派发
+  r = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "admin", messageId: "m6", text: "@机器人 在吗", mentioned: true, atMentioned: true }));
+  assert.equal(r.action, "dispatch");
+  if (r.action === "dispatch") {
+    assert.equal(r.peer, "group:g1:admin");
+    assert.equal(r.historyApplied, false, "禁言期间普通用户消息没有进入群历史");
+  }
+  // 管理员 @ 带媒体：collect 照常放行（见下一条票据测试），stats 只把普通禁言消息记为 group_muted
+  status = await hub.status();
+  assert.equal(status.stats.router.candidates, 0, "禁言群的未 @ 消息不进入主动插话 Router 评估");
+  assert.equal(status.stats.router.triggered, 0);
+  assert.equal(status.stats.media.submitted, 0);
+
+  // 距到期 1 秒时仍在禁言
+  clock = NOW + 15 * 60_000 - 1000;
+  r = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "m8", text: "@机器人 还在禁言", mentioned: true, atMentioned: true }));
+  assert.equal(r.action, "drop");
+  if (r.action === "drop") assert.equal(r.reason, "group_muted");
+  // 到期自动解除
+  clock = NOW + 15 * 60_000 + 1;
+  r = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "m9", text: "@机器人 恢复了吗", mentioned: true, atMentioned: true }));
+  assert.equal(r.action, "dispatch");
+  status = await hub.status();
+  assert.equal(status.mutes.length, 0, "到期的禁言自动清理");
+
+  // 策略里的默认时长可调；工具可显式指定其它合法时长
+  const customHub = new Hub({ settings: settingsWith({ admins: ["admin"], muteDefaultMinutes: 7 }), now: () => NOW });
+  assert.equal(customHub.muteGroup({ channel: "qq", account: "acc", peer: "group:g1", by: "admin" }).minutes, 7);
+  assert.equal(customHub.muteGroup({ channel: "qq", account: "acc", peer: "group:g1", by: "admin", minutes: 60 }).minutes, 60);
+});
+
+test("暂时禁言对 pending 媒体票据生效：禁言前 collect 的普通用户票据 submit 时丢弃，管理员明确 @ 的票据 submit 仍放行", async () => {
+  const hub = new Hub({ settings: settingsWith({ admins: ["admin"] }), now: () => NOW });
+  const pending = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "p1", text: "@机器人 看图", hasMedia: true, mentioned: true, atMentioned: true }));
+  assert.equal(pending.action, "collect");
+  const adminPending = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "admin", messageId: "p2", text: "@机器人 管理员看图", hasMedia: true, mentioned: true, atMentioned: true }));
+  assert.equal(adminPending.action, "collect");
+  hub.muteGroup({ channel: "qq", account: "acc", peer: "group:g1:u1", by: "admin", minutes: 15 });
+  assert.equal(pending.action, "collect");
+  const dropped = await hub.submit({ ticket: pending.ticket, attachments: [{ kind: "image", data: PNG_1X1, mime: "image/png", filename: "a.png" }] });
+  assert.equal(dropped.action, "drop");
+  if (dropped.action === "drop") assert.equal(dropped.reason, "group_muted");
+  assert.equal(adminPending.action, "collect");
+  const allowed = await hub.submit({ ticket: adminPending.ticket, attachments: [{ kind: "image", data: PNG_1X1, mime: "image/png", filename: "b.png" }] });
+  assert.equal(allowed.action, "dispatch");
+  assert.equal((await hub.status()).stats.media.submitted, 1, "被禁言丢弃的票据不处理附件，只有管理员 @ 票据提交成功");
+});
+
+test("channels_hub_mute 工具：仅管理员在群聊会话可调用；默认用策略时长，可指定 minutes；私聊/web/非管理员被拒绝", async () => {
+  const hub = new Hub({ settings: settingsWith({ admins: ["admin"], muteDefaultMinutes: 10 }), now: () => NOW });
+  const env = fakeContext();
+  registerTools(env.ctx, hub);
+  const tool = env.tools.find((item) => item.name === "channels_hub_mute");
+  assert.ok(tool, "应注册 channels_hub_mute 工具");
+  assert.ok(tool.description.includes("闭嘴"));
+  assert.equal(tool.schema.properties.minutes.maximum, 1440);
+  const adminSession = { id: "s-mute", channel: "hub-qq", account: "acc", peer: "group:g1:admin", sender: "admin" };
+  const first = await tool.run({}, adminSession);
+  assert.equal(first.ok, true);
+  assert.equal(first.muted, true);
+  assert.equal(first.minutes, 10, "不传 minutes 使用策略 muteDefaultMinutes");
+  assert.equal(first.conversationId, "g1");
+  assert.match(first.until, /^\d{4}-\d{2}-\d{2}T/);
+  const second = await tool.run({ minutes: 30 }, adminSession);
+  assert.equal(second.minutes, 30, "显式 minutes 覆盖默认时长");
+  assert.equal(Date.parse(second.until) - Date.parse(second.startedAt), 30 * 60_000);
+  await assert.rejects(() => tool.run({}, { ...adminSession, sender: "u1" }), /只有管理员/);
+  await assert.rejects(() => tool.run({}, { ...adminSession, sender: "" }), /只有管理员/);
+  await assert.rejects(() => tool.run({}, { id: "s-web", channel: "web" }), /不在消息渠道会话中/);
+  await assert.rejects(() => tool.run({ minutes: 0 }, adminSession), /1–1440/);
+  await assert.rejects(() => tool.run({ minutes: 1441 }, adminSession), /1–1440/);
+  await assert.rejects(() => tool.run({ minutes: 1.5 }, adminSession), /1–1440/);
+  await assert.rejects(() => tool.run({}, { ...adminSession, peer: "direct:u1" }), /只支持群聊/);
+  const status = await hub.status();
+  assert.equal(status.mutes.length, 1);
+  assert.equal(status.mutes[0].minutes, 30);
+  assert.equal(status.mutes[0].channel, "qq");
+  assert.equal(status.mutes[0].conversationId, "g1");
+});
+
 test("群聊默认引用策略：仅明确 @ 触发的消息固定引用；回复/称呼机器人触发默认 quote=false，且用后即消", async () => {
   const hub = new Hub({ settings: settingsWith(), now: () => NOW });
   // 1) 群聊明确 @ 机器人触发：不产生禁引用标记，子插件默认保留 replyTo（引用原消息）
