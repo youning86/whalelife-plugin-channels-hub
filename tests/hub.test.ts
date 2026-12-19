@@ -352,9 +352,10 @@ test("reportAdapter 更新连接总览，非法渠道/账号拒绝；status 返�
   assert.equal((await hub.status()).adapters[0].state, "online");
 });
 
-test("媒体消息两阶段：ingest 返回 collect，submit 后父插件统一 ASR/图片/omni 文件视频处理并进入历史", async () => {
+test("媒体消息两阶段：ingest 返回 collect，submit 后父插件统一 ASR/图片/omni 视频文件处理，文本文件只缓存路径并进入历史", async () => {
   const transcribed: any[] = [];
   const readCalls: any[] = [];
+  const cached: any[] = [];
   const hub = new Hub({
     settings: settingsWith(), now: () => NOW,
     media: {
@@ -363,6 +364,7 @@ test("媒体消息两阶段：ingest 返回 collect，submit 后父插件统一 
         readCalls.push(input);
         return { text: input.kind === "video" ? "视频处理结果" : "文件正文" };
       },
+      cache: async (input) => { cached.push(input); return { path: "/cache/" + input.filename }; },
     },
   });
   const collected = await hub.ingest(event({ kind: "group", conversationId: "g", senderId: "u1", messageId: "a1", text: "大家好" }));
@@ -381,7 +383,8 @@ test("媒体消息两阶段：ingest 返回 collect，submit 后父插件统一 
       { kind: "image", data: PNG_1X1 },
       { kind: "audio", mime: "audio/ogg", filename: "voice.ogg", data: new TextEncoder().encode("OggS-fake") },
       { kind: "video", filename: "clip.mp4", mime: "video/mp4", data: new TextEncoder().encode("fake-video") },
-      { kind: "file", filename: "note.txt", data: new TextEncoder().encode("文件正文") },
+      { kind: "file", filename: "report.pdf", mime: "application/pdf", data: new TextEncoder().encode("%PDF-1.4") },
+      { kind: "file", filename: "note.txt", mime: "text/plain", data: new TextEncoder().encode("文件正文") },
     ],
   });
   assert.equal(done.action, "dispatch");
@@ -393,13 +396,19 @@ test("媒体消息两阶段：ingest 返回 collect，submit 后父插件统一 
   assert.equal(readCalls.length, 2);
   assert.equal(readCalls[0].filename, "clip.mp4");
   assert.equal(readCalls[0].kind, "video");
-  assert.equal(readCalls[1].filename, "note.txt");
+  assert.equal(readCalls[1].filename, "report.pdf");
   assert.equal(readCalls[1].kind, undefined);
+  assert.equal(cached.length, 1, "txt/md 文本文件只缓存原始文件，不交给 omni.read 展开正文");
+  assert.equal(cached[0].filename, "note.txt");
+  assert.equal(new TextDecoder().decode(cached[0].bytes), "文件正文");
   assert.match(done.message.text, /^【群聊最近 1 条/);
   assert.match(done.message.text, /大家好/);
   assert.match(done.message.text, /【语音转写】语音里的内容/);
   assert.match(done.message.text, /【视频：clip\.mp4 · 听说读写处理】\n视频处理结果\n【视频结束】/);
-  assert.match(done.message.text, /【文件：note\.txt · 听说读写处理】\n文件正文\n【文件结束】/);
+  assert.match(done.message.text, /【文件：report\.pdf · 听说读写处理】\n文件正文\n【文件结束】/);
+  assert.match(done.message.text, /【文本文件已缓存：note\.txt】/);
+  assert.match(done.message.text, /路径：\/cache\/note\.txt/);
+  assert.equal(done.message.text.includes("【文件：note.txt"), false, "文本文件不再把正文拼进上下文");
   assert.equal(done.historyApplied, true);
   const status = await hub.status();
   assert.equal(status.stats.dispatched, 1);

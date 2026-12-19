@@ -110,11 +110,11 @@ test("音频附件：omni/ASR 转写为【语音转写】文本；无字节/关�
   assert.equal(cacheBroken.text, "[语音]", "缓存写入失败回退占位词");
 });
 
-test("文件附件：优先交给 omni.read；omni 缺失/失败/文本读取关闭时缓存文件并把路径与说明交给模型", async () => {
+test("文件附件：文本类文件只缓存原始文件并返回路径（不展开正文）；非文本交给 omni.read，失败/缺失时缓存路径", async () => {
   const md = enc("# 标题\n这是正文");
+  const readCalls: any[] = [];
   const readMedia = async (input: any) => {
-    if (input.filename === "notes.md") return { kind: "text", text: "# 标题\n这是正文" };
-    if (input.filename === "中文.txt") return { kind: "text", text: "你好" };
+    readCalls.push(input);
     throw new Error("不支持的二进制文件");
   };
   const cached: any[] = [];
@@ -128,29 +128,35 @@ test("文件附件：优先交给 omni.read；omni 缺失/失败/文本读取关
     { kind: "file", filename: "dir/中文.txt", data: enc("你好") },
   ], "看文件", { settings: { ...DEFAULT_MEDIA }, readMedia, cacheMedia });
   assert.ok(result.text.includes("看文件"));
-  assert.ok(result.text.includes("【文件：notes.md · 听说读写处理】\n# 标题\n这是正文\n【文件结束】"));
+  // notes.md / 中文.txt：不调用 omni.read，不展开正文，只给缓存路径
+  assert.match(result.text, /【文本文件已缓存：notes\.md】\n类型：文件（text\/markdown，\d+ 字节）\n路径：\/cache\/notes\.md\n说明：文本类文件不直接展开正文，仅缓存原始文件供模型按需读取。/);
+  assert.match(result.text, /【文本文件已缓存：中文\.txt】\n类型：文件（[^\n]+）\n路径：\/cache\/中文\.txt/);
+  assert.equal(result.text.includes("# 标题"), false, "文本文件正文不进入模型上下文");
+  assert.equal(result.text.includes("你好"), false, "文本文件正文不进入模型上下文");
+  assert.deepEqual(cached[0].bytes, md);
+  assert.equal(cached[0].filename, "notes.md");
+  // 非文本文件交给 omni.read；失败后同样缓存路径
+  assert.deepEqual(readCalls.map((call) => call.filename), ["archive.zip", "photo.png"]);
   assert.ok(result.text.includes("【未处理文件已缓存：archive.zip】"));
   assert.match(result.text, /路径：\/cache\/archive\.zip/);
   assert.match(result.text, /调用「听说读写」插件处理文件失败：不支持的二进制文件/);
-  // photo.png 被 omni.read 抛错 → 同样缓存路径
   assert.ok(result.text.includes("【未处理文件已缓存：photo.png】"));
   // 超限/无数据无法处理也不缓存
   assert.ok(result.text.includes("[文件：big.txt]"));
   assert.ok(result.text.includes("[文件：no-data.txt]"));
-  assert.ok(result.text.includes("【文件：中文.txt · 听说读写处理】\n你好\n【文件结束】"));
   assert.equal(result.stats.files, 6);
   assert.equal(result.stats.textFiles, 2);
-  assert.equal(result.stats.cached, 2);
-  assert.equal(cached[0].filename, "archive.zip");
+  assert.equal(result.stats.cached, 4);
+  assert.deepEqual(cached.map((item) => item.filename), ["notes.md", "archive.zip", "photo.png", "中文.txt"]);
 
-  // 没有 omni.read：有缓存 → 缓存路径与说明；无缓存 → 原占位词
+  // 没有 omni.read：非文本有缓存 → 缓存路径与说明；无缓存 → 原占位词（文本文件不依赖 omni）
   const noOmni = await processAttachments([{ kind: "file", filename: "report.pdf", data: enc("%PDF-1.4 fake") }], "", { settings: { ...DEFAULT_MEDIA }, cacheMedia });
   assert.match(noOmni.text, /【未处理文件已缓存：report\.pdf】/);
   assert.match(noOmni.text, /未安装或未启用「听说读写」（omni）插件的「读」/);
   const noCache = await processAttachments([{ kind: "file", filename: "notes.md", data: md }], "", { settings: { ...DEFAULT_MEDIA } });
   assert.equal(noCache.text, "[文件：notes.md]");
 
-  // 关闭文本文件读取：不调用 omni，直接缓存路径
+  // 关闭文本文件缓存：不调用 omni.read，也不缓存，只留占位
   let called = 0;
   const disabled = await processAttachments([{ kind: "file", filename: "notes.md", data: md }], "", {
     settings: { ...DEFAULT_MEDIA, readTextFiles: false },
@@ -158,15 +164,15 @@ test("文件附件：优先交给 omni.read；omni 缺失/失败/文本读取关
     cacheMedia,
   });
   assert.equal(called, 0);
-  assert.match(disabled.text, /【未处理文件已缓存：notes\.md】/);
-  assert.match(disabled.text, /文本文件读取已在媒体设置中关闭/);
+  assert.equal(disabled.text, "[文件：notes.md]");
   assert.equal(disabled.stats.textFiles, 0);
+  assert.equal(disabled.stats.cached, 0);
 
-  // omni 返回截断标记
-  const clipped = await processAttachments([{ kind: "file", filename: "long.txt", data: enc("a".repeat(500)) }], "", {
+  // 非文本 omni 返回截断标记
+  const clipped = await processAttachments([{ kind: "file", filename: "long.pdf", mime: "application/pdf", data: enc("a".repeat(500)) }], "", {
     settings: { ...DEFAULT_MEDIA }, readMedia: async () => ({ text: "截断后的内容", truncated: true }),
   });
-  assert.ok(clipped.text.includes("【文件：long.txt · 听说读写处理】\n截断后的内容\n…[内容过长，已截断]\n【文件结束】"));
+  assert.ok(clipped.text.includes("【文件：long.pdf · 听说读写处理】\n截断后的内容\n…[内容过长，已截断]\n【文件结束】"));
 });
 
 test("视频附件：交给 omni.read 处理；omni 缺失/失败时缓存原视频并返回路径；无字节/超限只留占位；无效图片缓存路径", async () => {
@@ -282,4 +288,53 @@ test("视频附件：交给 omni.read 处理；omni 缺失/失败时缓存原视
   const droppedNoCache = await processAttachments([{ kind: "image", filename: "anim.gif", data: enc("GIF89a-fake") }, { kind: "unknown", data: new Uint8Array(1) }, null], "", { settings: { ...DEFAULT_MEDIA } });
   assert.equal(droppedNoCache.text, "");
   assert.equal(droppedNoCache.stats.dropped, 3);
+});
+
+test("txt/md 文本文件只缓存原始文件并返回路径，不调用 omni.read 展开正文；超过缓存单文件上限的媒体直接不保存", async () => {
+  const longText = "甲".repeat(20);
+  let readCalls = 0;
+  const cached: any[] = [];
+  const cacheMedia = async (input: any) => { cached.push(input); return { path: "/cache/" + input.filename }; };
+  const result = await processAttachments([
+    { kind: "file", filename: "note.txt", mime: "text/plain", data: enc(longText) },
+    { kind: "file", filename: "readme.md", mime: "text/markdown", data: enc(longText) },
+  ], "", {
+    settings: { ...DEFAULT_MEDIA },
+    readMedia: async () => { readCalls += 1; return { kind: "text", text: longText }; },
+    cacheMedia,
+  });
+  assert.equal(readCalls, 0, "文本文件不交给 omni.read");
+  assert.match(result.text, /【文本文件已缓存：note\.txt】[\s\S]*路径：\/cache\/note\.txt/);
+  assert.match(result.text, /【文本文件已缓存：readme\.md】[\s\S]*路径：\/cache\/readme\.md/);
+  assert.equal(result.text.includes("甲"), false, "文本正文不进入模型上下文");
+  assert.equal(result.text.includes(longText), false);
+  assert.equal(result.stats.textFiles, 2);
+  assert.equal(result.stats.cached, 2);
+  assert.deepEqual(cached.map((item) => item.filename), ["note.txt", "readme.md"]);
+  assert.equal(new TextDecoder().decode(cached[0].bytes), longText);
+
+  // 缓存单文件上限：超限的文本/音频/无效图片都不落盘、不计数；刚好等于上限允许缓存
+  cached.length = 0;
+  const limitSettings = { ...DEFAULT_MEDIA, cacheMaxFileBytes: 4 };
+  const skippedText = await processAttachments([
+    { kind: "file", filename: "big.txt", mime: "text/plain", data: enc("12345") },
+  ], "", { settings: limitSettings, cacheMedia, logger: { info() {}, warn() {} } });
+  assert.equal(skippedText.text, "[文件：big.txt]");
+  assert.equal(skippedText.stats.cached, 0);
+  const skippedAudio = await processAttachments([
+    { kind: "audio", filename: "voice.ogg", mime: "audio/ogg", data: enc("12345") },
+  ], "", { settings: limitSettings, cacheMedia, logger: { info() {}, warn() {} } });
+  assert.equal(skippedAudio.text, "[语音]");
+  assert.equal(skippedAudio.stats.cached, 0);
+  const skippedImage = await processAttachments([
+    { kind: "image", filename: "bad.gif", mime: "image/gif", data: enc("12345") },
+  ], "", { settings: limitSettings, cacheMedia, logger: { info() {}, warn() {} } });
+  assert.equal(skippedImage.text, "");
+  assert.equal(cached.length, 0, "超过上限的媒体不调用缓存写入");
+  const fitAudio = await processAttachments([
+    { kind: "audio", filename: "voice.ogg", mime: "audio/ogg", data: enc("1234") },
+  ], "", { settings: limitSettings, cacheMedia });
+  assert.match(fitAudio.text, /【未处理音频已缓存：voice\.ogg】/);
+  assert.equal(fitAudio.stats.cached, 1);
+  assert.equal(cached.length, 1);
 });

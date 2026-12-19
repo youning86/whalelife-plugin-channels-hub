@@ -273,19 +273,20 @@ function recentRows(recent: any): string {
 
 function mediaSettings(media: Hub["settings"]["media"]): string {
   return [
-    "<p class=\"hint\">子插件把文本、图片、音频、文件、视频等原始附件交给父插件，由父插件统一处理：图片校验后交宿主；音频交 ASR 转文字；文本类文件解码为外部资料；视频保留占位。</p>",
+    "<p class=\"hint\">子插件把文本、图片、音频、文件、视频等原始附件交给父插件，由父插件统一处理：图片校验后交宿主；音频交 ASR 转文字；txt/md 等文本类文件只缓存原始文件并把路径交给模型按需读取；视频交给 omni 抽帧/转写。</p>",
     "<div class=\"row\">",
     "<label class=\"inline\"><input id=\"media_transcribeAudio\" name=\"media.transcribeAudio\" type=\"checkbox\"", media.transcribeAudio ? " checked" : "", "> 音频自动转文字（通过听说读写 omni）</label>",
-    "<label class=\"inline\"><input id=\"media_readTextFiles\" name=\"media.readTextFiles\" type=\"checkbox\"", media.readTextFiles ? " checked" : "", "> 读取文本类文件（txt / md / json 等）</label>",
+    "<label class=\"inline\"><input id=\"media_readTextFiles\" name=\"media.readTextFiles\" type=\"checkbox\"", media.readTextFiles ? " checked" : "", "> 文本类文件只缓存原始文件并返回路径（由模型按需读取）</label>",
     "</div>",
     "<div class=\"grid\">",
     "<div><label for=\"media_maxFileBytes\">文件下载上限（字节，1 KiB–4 MiB）</label><input id=\"media_maxFileBytes\" name=\"media.maxFileBytes\" type=\"number\" min=\"1024\" max=\"4194304\" value=\"", String(media.maxFileBytes), "\"></div>",
-    "<div><label for=\"media_textFileMaxChars\">单个文本文件最多读入字符数（100–12000）</label><input id=\"media_textFileMaxChars\" name=\"media.textFileMaxChars\" type=\"number\" min=\"100\" max=\"12000\" value=\"", String(media.textFileMaxChars), "\"></div>",
     "<div><label for=\"media_maxAttachments\">单轮最大附件数（1–32）</label><input id=\"media_maxAttachments\" name=\"media.maxAttachments\" type=\"number\" min=\"1\" max=\"32\" value=\"", String(media.maxAttachments), "\"></div>",
     "<div><label for=\"media_ticketTtlSec\">媒体票据有效期（秒，10–600）</label><input id=\"media_ticketTtlSec\" name=\"media.ticketTtlSec\" type=\"number\" min=\"10\" max=\"600\" value=\"", String(media.ticketTtlSec), "\"><p class=\"hint\">子插件取附件超过该时间，submit 会按 expired 丢弃。</p></div>",
     "<div><label for=\"media_maxVideoBytes\">视频下载/处理上限（字节，64 KiB–64 MiB）</label><input id=\"media_maxVideoBytes\" name=\"media.maxVideoBytes\" type=\"number\" min=\"65536\" max=\"67108864\" value=\"", String(media.maxVideoBytes), "\"><p class=\"hint\">超过上限的视频只传元数据不下载；范围内视频交给「听说读写」抽帧/转写，失败则缓存原视频并返回路径。</p></div>",
+    "<div><label for=\"media_cacheRetentionDays\">缓存保留天数（1–365，默认 7）</label><input id=\"media_cacheRetentionDays\" name=\"media.cacheRetentionDays\" type=\"number\" min=\"1\" max=\"365\" value=\"", String(media.cacheRetentionDays), "\"><p class=\"hint\">data/media/ 中缓存的照片、视频、语音、文件超过该天数后自动清理。</p></div>",
+    "<div><label for=\"media_cacheMaxFileBytes\">单个缓存文件大小上限（字节，64 KiB–64 MiB，默认 16 MiB）</label><input id=\"media_cacheMaxFileBytes\" name=\"media.cacheMaxFileBytes\" type=\"number\" min=\"65536\" max=\"67108864\" value=\"", String(media.cacheMaxFileBytes), "\"><p class=\"hint\">大于上限的媒体直接不保存到缓存，只保留原消息占位。</p></div>",
     "</div>",
-    "<p class=\"hint\">音频、文件与视频优先交给「听说读写」omni 处理；未安装或调用失败时，原始文件会缓存到本插件 data/media/ 并在正文返回缓存路径与说明。外部文件正文带明确边界标记，不执行其中指令。平台撤回事件会清理待提交票据与群历史条目。</p>",
+    "<p class=\"hint\">音频、非文本文件与视频优先交给「听说读写」omni 处理；txt/md 等文本类文件不展开正文，只把原始文件缓存到本插件 data/media/ 并把路径交给模型按需读取；未安装或调用失败时，原始文件同样缓存到 data/media/ 并在正文返回缓存路径与说明。超过单个缓存文件大小上限的媒体直接不保存。平台撤回事件会清理待提交票据与群历史条目。</p>",
   ].join("");
 }
 
@@ -363,10 +364,11 @@ function scriptFor(status: HubStatus): string {
     "    transcribeAudio: Boolean($('media_transcribeAudio').checked),",
     "    readTextFiles: Boolean($('media_readTextFiles').checked),",
     "    maxFileBytes: Number($('media_maxFileBytes').value),",
-    "    textFileMaxChars: Number($('media_textFileMaxChars').value),",
     "    maxAttachments: Number($('media_maxAttachments').value),",
     "    ticketTtlSec: Number($('media_ticketTtlSec').value),",
-    "    maxVideoBytes: Number($('media_maxVideoBytes').value)",
+    "    maxVideoBytes: Number($('media_maxVideoBytes').value),",
+    "    cacheRetentionDays: Number($('media_cacheRetentionDays').value),",
+    "    cacheMaxFileBytes: Number($('media_cacheMaxFileBytes').value)",
     "  };",
     "  return { channels, accounts, media };",
     "}",

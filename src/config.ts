@@ -33,6 +33,8 @@ export const DEFAULT_MEDIA: HubMediaSettings = {
   maxAttachments: 32,
   ticketTtlSec: 120,
   maxVideoBytes: 32 * 1024 * 1024,
+  cacheRetentionDays: 7,
+  cacheMaxFileBytes: 16 * 1024 * 1024,
 };
 
 export const DEFAULT_POLICY: ChannelPolicy = {
@@ -224,6 +226,8 @@ export function sanitizeMedia(raw: unknown, fallback: HubMediaSettings = DEFAULT
     maxAttachments: whole(source.maxAttachments, fallback.maxAttachments, 1, 32),
     ticketTtlSec: whole(source.ticketTtlSec, fallback.ticketTtlSec, 10, 600),
     maxVideoBytes: whole(source.maxVideoBytes, fallback.maxVideoBytes, 64 * 1024, 64 * 1024 * 1024),
+    cacheRetentionDays: whole(source.cacheRetentionDays, fallback.cacheRetentionDays, 1, 365),
+    cacheMaxFileBytes: whole(source.cacheMaxFileBytes, fallback.cacheMaxFileBytes, 64 * 1024, 64 * 1024 * 1024),
   };
 }
 

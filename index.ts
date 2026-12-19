@@ -185,7 +185,15 @@ export async function apply(ctx: BaseContext, options: { mediaDir?: string } = {
     }
   };
   watch<OmniService>("omni", (service) => { omni = service; });
+  const syncCacheSettings = () => {
+    const media = hub.settings.media;
+    mediaCache.configure({
+      ttlMs: Math.max(1, Math.round(Number(media.cacheRetentionDays) || 7)) * 24 * 60 * 60 * 1000,
+      maxFileBytes: media.cacheMaxFileBytes,
+    });
+  };
   media.cache = async (input) => {
+    syncCacheSettings();
     const saved = await mediaCache.save({
       bytes: input.bytes,
       ...(input.filename ? { filename: input.filename } : {}),
@@ -204,6 +212,9 @@ export async function apply(ctx: BaseContext, options: { mediaDir?: string } = {
       catch (error: any) { ctx.logger.warn("广播渠道策略变更失败", { error: String(error?.message ?? error) }); }
     },
   });
+  // 启动时按当前设置同步缓存策略并清理过期/超量缓存。
+  syncCacheSettings();
+  void mediaCache.prune().catch(() => undefined);
 
   const service: HubApi = {
     policy: async (channel, account) => hub.policy(channel, account),

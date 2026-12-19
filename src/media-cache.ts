@@ -7,7 +7,8 @@
  * 把收到的音频/文件/视频/图片原始字节落盘到本插件 data/media/，把绝对路径交给模型。
  *   - 文件名带时间戳 + 随机串前缀，过滤路径分隔符/控制字符，禁止目录穿越；
  *   - 只清理本缓存自己命名的文件（时间戳-随机串-原名），不碰目录中的其它文件；
- *   - 默认保留 24 小时，最多 500 个文件 / 256 MiB，每次写入后按 mtime 从旧到新清理。
+ *   - 默认保留 7 天（可由设置调整），单个缓存文件默认最大 16 MiB（超过直接不保存）；
+ *   - 另设兜底上限 500 个文件 / 256 MiB，每次写入后按时间从旧到新清理。
  */
 import { randomBytes } from "node:crypto";
 import { mkdir, readdir, stat, unlink, writeFile } from "node:fs/promises";
@@ -16,6 +17,9 @@ import { fileURLToPath } from "node:url";
 
 export const DEFAULT_MEDIA_CACHE_DIR = fileURLToPath(new URL("../data/media/", import.meta.url));
 export const CACHE_FILE_PATTERN = /^\d{14}-[a-f0-9]{8}-.+$/;
+export const DEFAULT_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const DEFAULT_CACHE_MAX_FILE_BYTES = 16 * 1024 * 1024;
+export const MAX_CACHE_FILE_BYTES = 64 * 1024 * 1024;
 
 function stampTime(name: string): number | null {
   const match = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})-/.exec(name);
@@ -30,10 +34,13 @@ export type MediaCacheSaveResult = { path: string; bytes: number };
 export type MediaCacheOptions = {
   dir?: string;
   ttlMs?: number;
+  maxFileBytes?: number;
   maxFiles?: number;
   maxBytes?: number;
   now?: () => number;
 };
+
+export type MediaCacheConfig = Pick<MediaCacheOptions, "ttlMs" | "maxFileBytes" | "maxFiles" | "maxBytes">;
 
 function safeCacheName(value: unknown): string {
   let name = typeof value === "string" ? value : "";
@@ -52,23 +59,37 @@ function safeCacheName(value: unknown): string {
 
 export class MediaCache {
   readonly dir: string;
-  readonly ttlMs: number;
-  readonly maxFiles: number;
-  readonly maxBytes: number;
+  ttlMs: number;
+  maxFileBytes: number;
+  maxFiles: number;
+  maxBytes: number;
   #now: () => number;
   #pruneChain: Promise<void> = Promise.resolve();
 
   constructor(options: MediaCacheOptions = {}) {
     this.dir = resolve(options.dir ?? DEFAULT_MEDIA_CACHE_DIR);
-    this.ttlMs = Math.max(60_000, Math.round(options.ttlMs ?? 24 * 60 * 60 * 1000));
-    this.maxFiles = Math.max(1, Math.round(options.maxFiles ?? 500));
-    this.maxBytes = Math.max(1024 * 1024, Math.round(options.maxBytes ?? 256 * 1024 * 1024));
+    this.ttlMs = DEFAULT_CACHE_TTL_MS;
+    this.maxFileBytes = DEFAULT_CACHE_MAX_FILE_BYTES;
+    this.maxFiles = 500;
+    this.maxBytes = 256 * 1024 * 1024;
+    this.configure(options);
     this.#now = options.now ?? Date.now;
+  }
+
+  /** 运行时更新保留天数/单文件上限等缓存策略（保存设置后立即生效）。 */
+  configure(options: MediaCacheConfig = {}): void {
+    if (options.ttlMs !== undefined) this.ttlMs = Math.max(60_000, Math.round(options.ttlMs));
+    if (options.maxFileBytes !== undefined) this.maxFileBytes = Math.min(MAX_CACHE_FILE_BYTES, Math.max(1024, Math.round(options.maxFileBytes)));
+    if (options.maxFiles !== undefined) this.maxFiles = Math.max(1, Math.round(options.maxFiles));
+    if (options.maxBytes !== undefined) this.maxBytes = Math.max(1024 * 1024, Math.round(options.maxBytes));
   }
 
   async save(input: MediaCacheSaveInput): Promise<MediaCacheSaveResult> {
     const bytes = input?.bytes;
     if (!(bytes instanceof Uint8Array) || bytes.length === 0) throw new Error("缓存内容为空");
+    if (bytes.length > this.maxFileBytes) {
+      throw new Error(`文件 ${bytes.length} 字节，超过缓存大小上限 ${this.maxFileBytes} 字节，不保存`);
+    }
     await mkdir(this.dir, { recursive: true });
     const now = this.#now();
     const stamp = new Date(now).toISOString().replace(/[-:T]/g, "").slice(0, 14);

@@ -125,7 +125,7 @@ export function fakeHub(overrides: Partial<ChannelPolicy> = {}): FakeHub {
     tickets: new Map<string, any>(),
     statusValue: {
       policies: {}, accountPolicies: {}, knownAccounts: { qq: [], feishu: [], telegram: [], discord: [] },
-      media: { transcribeAudio: true, readTextFiles: true, maxFileBytes: 1048576, textFileMaxChars: 8000, maxAttachments: 32, ticketTtlSec: 120, maxVideoBytes: 33554432 },
+      media: { transcribeAudio: true, readTextFiles: true, maxFileBytes: 1048576, textFileMaxChars: 8000, maxAttachments: 32, ticketTtlSec: 120, maxVideoBytes: 33554432, cacheRetentionDays: 7, cacheMaxFileBytes: 16777216 },
       adapters: [],
       stats: {
         total: 0, dispatched: 0, dropped: 0, byReason: {},

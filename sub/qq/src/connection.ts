@@ -215,6 +215,8 @@ export class OneBotConnection {
       return;
     }
     // 消息事件交给上层；撤回通知交给 onRecall；其余 meta_event / request / 心跳通知忽略。
+    // 群文件/群空间上传通知（notice_type: group_upload）故意忽略：不自动下载、进入采集或写入缓存，
+    // 只有 LLM 明确要求保存文件时，才由 LLM 侧工具显式读取/保存。
     if (payload && typeof payload === "object" && (payload.post_type === "message" || payload.post_type === "message_sent")) {
       try { this.#options.onEvent(payload); }
       catch (error: any) { this.#options.logger?.warn("事件处理失败：" + String(error?.message ?? error)); }

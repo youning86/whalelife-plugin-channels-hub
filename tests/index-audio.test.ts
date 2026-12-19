@@ -4,7 +4,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { apply } from "../index.ts";
@@ -220,15 +220,16 @@ test("文件与视频优先交给 omni.read（听说读写）；omni 调用失�
   ]);
   assert.equal(ok.action, "dispatch");
   if (ok.action === "dispatch") {
-    assert.match(ok.message.text, /【文件：note\.md · 听说读写处理】\n文件抽取正文\n【文件结束】/);
+    assert.match(ok.message.text, /【文本文件已缓存：note\.md】\n类型：文件（text\/markdown，4 字节）\n路径：([^\n]+)\n说明：文本类文件不直接展开正文，仅缓存原始文件供模型按需读取。/);
+    assert.equal(ok.message.text.includes("文件抽取正文"), false, "文本文件正文不进入模型上下文");
     assert.match(ok.message.text, /【视频：clip\.mp4 · 听说读写处理】\n视频抽帧摘要\n【视频结束】/);
+    const notePath = /【文本文件已缓存：note\.md】[\s\S]*?路径：([^\n]+)/.exec(ok.message.text)?.[1];
+    assert.ok(notePath && notePath.startsWith(mediaDir), "文本文件缓存路径应位于 mediaDir 下");
+    assert.equal(await readFile(notePath!, "utf8"), "# hi", "缓存的是原始文本文件");
   }
-  assert.equal(readCalls.length, 2);
-  assert.equal(readCalls[0].filename, "note.md");
-  assert.equal(readCalls[0].kind, undefined);
-  assert.equal(readCalls[0].base64, Buffer.from("# hi").toString("base64"));
-  assert.equal(readCalls[1].filename, "clip.mp4");
-  assert.equal(readCalls[1].kind, "video");
+  assert.equal(readCalls.length, 1, "文本文件不交给 omni.read，仅视频交给 omni.read");
+  assert.equal(readCalls[0].filename, "clip.mp4");
+  assert.equal(readCalls[0].kind, "video");
 
   // omni.read 抛错 → 缓存原文件到 mediaDir，正文给出路径与说明
   const pdfBytes = new TextEncoder().encode("%PDF-fake-content");
@@ -258,8 +259,8 @@ test("文件与视频优先交给 omni.read（听说读写）；omni 调用失�
   assert.equal(noOmni.action, "dispatch");
   let noOmniText = "";
   if (noOmni.action === "dispatch") noOmniText = noOmni.message.text;
-  assert.match(noOmniText, /【未处理文件已缓存：missing\.txt】/);
-  assert.match(noOmniText, /未安装或未启用「听说读写」（omni）插件的「读」/);
+  assert.match(noOmniText, /【文本文件已缓存：missing\.txt】/);
+  assert.match(noOmniText, /文本类文件不直接展开正文，仅缓存原始文件供模型按需读取/);
   const lastPath = [...noOmniText.matchAll(/路径：([^\n]+)/g)].map((match) => match[1])[0];
   assert.ok(lastPath && lastPath.startsWith(mediaDir));
   assert.deepEqual(new Uint8Array(await readFile(lastPath)), noOmniBytes);
@@ -267,7 +268,8 @@ test("文件与视频优先交给 omni.read（听说读写）；omni 调用失�
   const status = await service.status();
   assert.equal(status.stats.media.files, 3);
   assert.equal(status.stats.media.videos, 2);
-  assert.equal(status.stats.media.cached, 3);
+  assert.equal(status.stats.media.cached, 4, "note.md、bad.pdf、bad.mp4、missing.txt");
+  assert.equal(status.stats.media.textFiles, 2, "note.md 与 missing.txt 以缓存路径方式处理");
 });
 
 test("视频原生多模态：omni.read 请求 native，抽帧转成消息图片随正文派发，无效帧被过滤；仅文本时保持文本摘要", async () => {
@@ -327,4 +329,33 @@ test("视频原生多模态：omni.read 请求 native，抽帧转成消息图片
     assert.equal(textOnly.images, undefined);
     assert.match(textOnly.message.text, /【视频：remote\.mp4 · 听说读写处理】\n远端读模型摘要\n【视频结束】/);
   }
+});
+
+test("缓存策略来自配置并立即生效：保留天数与单文件上限写入状态，超过上限不保存", async () => {
+  const env = fakeContext();
+  env.savedConfig["config.json"] = { media: { cacheRetentionDays: 3, cacheMaxFileBytes: 65536 } };
+  const mediaDir = await mkdtemp(join(tmpdir(), "channels-hub-cache-policy-"));
+  await apply(env.ctx, { mediaDir });
+  const service = env.provided.get("channels-hub") as HubApi;
+  const submit = async (messageId: string, data: Uint8Array) => {
+    const collected = await service.ingest({
+      channel: "qq", account: "acc", kind: "direct", conversationId: "100", senderId: "200",
+      messageId, text: "", hasMedia: true,
+    });
+    assert.equal(collected.action, "collect");
+    if (collected.action !== "collect") throw new Error("unreachable");
+    return await service.submit({ ticket: collected.ticket, attachments: [{ kind: "audio", filename: "voice.ogg", mime: "audio/ogg", data }] });
+  };
+  const tooBig = await submit("c1", new Uint8Array(65537));
+  assert.equal(tooBig.action, "dispatch");
+  if (tooBig.action === "dispatch") assert.equal(tooBig.message.text, "[语音]");
+  assert.deepEqual(await readdir(mediaDir).catch(() => []), [], "超过单文件上限的媒体不落盘");
+  const fit = await submit("c2", new Uint8Array(65536));
+  assert.equal(fit.action, "dispatch");
+  if (fit.action === "dispatch") assert.match(fit.message.text, /【未处理音频已缓存：voice\.ogg】/);
+  assert.equal((await readdir(mediaDir)).length, 1);
+  const status = await service.status();
+  assert.equal(status.media.cacheRetentionDays, 3);
+  assert.equal(status.media.cacheMaxFileBytes, 65536);
+  assert.equal(status.stats.media.cached, 1);
 });

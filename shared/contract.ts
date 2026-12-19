@@ -40,11 +40,11 @@ export type TtsMode = "off" | "voice_only" | "voice_and_text";
 export type HubMediaSettings = {
   /** 收到音频附件时调用 ASR（需要语音插件提供 transcribe 服务）。 */
   transcribeAudio: boolean;
-  /** 收到文本类文件（txt/md/json 等）时读取正文作为外部资料；关闭后只留文件名占位。 */
+  /** 文本类文件（txt/md/json 等）是否缓存原始文件并把缓存路径交给模型按需读取；关闭后只留文件名占位。 */
   readTextFiles: boolean;
   /** 下载文件的最大字节数；更大的文件只传元数据，由父插件生成占位。 */
   maxFileBytes: number;
-  /** 单个文本文件最多读入多少字符。 */
+  /** 旧版文本内联读取字符上限（保留配置兼容；文本类文件现在只给缓存路径，不再展开正文）。 */
   textFileMaxChars: number;
   /** 单条消息最多物化多少个附件（1–32）。 */
   maxAttachments: number;
@@ -52,6 +52,10 @@ export type HubMediaSettings = {
   ticketTtlSec: number;
   /** 视频下载/处理上限（字节，64 KiB–64 MiB）；超过时子插件只传元数据，不下载视频字节。 */
   maxVideoBytes: number;
+  /** 未处理媒体缓存（data/media/）保留天数（1–365，默认 7）；超过后自动清理。 */
+  cacheRetentionDays: number;
+  /** 单个缓存文件大小上限（字节，64 KiB–64 MiB，默认 16 MiB）；超过上限的媒体直接不保存到缓存。 */
+  cacheMaxFileBytes: number;
 };
 
 export type ChannelPolicy = {

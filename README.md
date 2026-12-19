@@ -12,9 +12,11 @@
   - **统一媒体处理（优先调用「听说读写」omni 插件）**：子插件只把文本、图片、音频、文件、视频等原始附件交上来；
     - 图片校验 PNG/JPEG/WebP 后交宿主多模态；无效/不支持的图片缓存为本地路径；
     - **音频**交给 omni「听」转写（由 omni 负责远程多风格 ASR、SILK 解码、ffmpeg 转码）；omni 缺失或调用失败时缓存音频文件并把路径与说明交给模型（不再兼容旧的 zonos 插件）；
-    - **文件与视频**优先交给 omni「读」：`omni.read` 处理 PDF/文本/图片/视频抽帧与音轨转写；视频按 `maxVideoBytes` 下载；
-    - **omni 未安装或调用失败时的统一回退**：把原始音频/文件/视频/无效图片落盘缓存到本插件 `data/media/`，在正文写入缓存绝对路径与说明，由模型告知用户或按权限用文件工具查看；
-    - 文本类文件读取开关、最大附件数、票据有效期、视频上限均可配置；平台撤回/删除事件清理待提交票据与群历史；
+    - **txt/md 等文本类文件**不展开正文、不交给 omni.read：把原始文件缓存到 `data/media/`，只把缓存路径和说明交给模型，由模型决定是否按需读取（如 `omni_read` 等文件工具）；
+    - **非文本文件与视频**优先交给 omni「读」：`omni.read` 处理 PDF/图片/视频抽帧与音轨转写；视频按 `maxVideoBytes` 下载；
+    - **omni 未安装或调用失败时的统一回退**：把原始音频/非文本文件/视频/无效图片落盘缓存到本插件 `data/media/`，在正文写入缓存绝对路径与说明；**单个缓存文件超过 `cacheMaxFileBytes` 上限的直接不保存**（只留原占位）；
+    - **缓存保留与大小限制**：`data/media/` 所有照片/视频/语音/文件默认最多保留 **7 天**（`cacheRetentionDays` 可配置），单个缓存文件默认上限 **16 MiB**（`cacheMaxFileBytes` 可配置）；QQ 群文件/群空间上传通知（`group_upload`）默认不下载、不缓存，除非 LLM 主动要求保存；
+    - 文本类文件缓存开关、最大附件数、票据有效期、视频上限、缓存保留天数/单文件上限均可配置；平台撤回/删除事件清理待提交票据与群历史；
   - **出站 TTS**：父插件按渠道 `ttsMode` 调用 omni「说」合成语音（omni 未启用/不可用时自动回退文本）；`zonos` / `voice` 旧插件已被 omni 上位替代，不再接入；
   - **长回复转图片（防刷屏）**：出站前若回复字符数严格超过 `longReplyToImageThreshold` 且渠道开启 `longReplyToImage`，父插件用内置纯 Node 渲染器把回复排成白底长图 PNG（自动换行、Markdown 轻量降噪、超高自动分页），子插件按平台发送图片；可配置只发图片或同时发送文字版；渲染失败自动回退普通文本/TTS 流程；
   - 总览页与只读状态工具。
@@ -74,9 +76,10 @@
   ├─ 音频：调用 omni.transcribe（听说读写「听」）→ 转写成功追加 "【语音转写】文字"；
   │        omni 缺失或调用失败 → 缓存音频到 data/media/，正文写入路径与说明；
   │        关闭转写/无字节/超限 → "[语音]" 占位
-  ├─ 文件：优先 omni.read（听说读写「读」：PDF/文本/图片等）→ "【文件：名字 · 听说读写处理】…"；
-  │        文本读取关闭/omni 缺失/调用失败 → 缓存原文件到 data/media/，正文写入路径与说明；
-  │        超限或没拿到字节 → "[文件：名字]" 占位
+  ├─ 文件：txt/md 等文本类文件不展开正文 → 只缓存原始文件到 data/media/，正文给【文本文件已缓存：名字】+路径，
+  │        由模型决定是否用文件工具按需读取；关闭文本缓存 → "[文件：名字]" 占位；
+  │        非文本文件优先 omni.read（听说读写「读」：PDF/图片等）→ "【文件：名字 · 听说读写处理】…"；
+  │        omni 缺失/调用失败 → 缓存原文件到 data/media/，正文写入路径与说明；超限/没拿到字节/缓存超限 → "[文件：名字]" 占位
   ├─ 视频：子插件按 maxVideoBytes 下载字节 → 优先 omni.read(kind:"video", native:true)（抽帧/ASR 转写）→
   │        omni 开启「优先用主模型读图」时返回抽帧图片，父插件把 JPEG 抽帧随本条消息附给主模型（受 16 张/16 MiB 宿主上限约束），
   │        正文写入 "【视频：名字 · 听说读写处理】时长/抽帧数/音频转写/说明"；未开启或旧版 omni 只返回文本摘要时写入摘要文本；
@@ -314,12 +317,14 @@ whalelife-plugin-channels-hub/
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `transcribeAudio` | `true` | 收到音频附件时调用「听说读写」omni 的「听」转写；关闭、无字节或超限时保留 `[语音]` 占位；开启但 omni 缺失/失败时缓存音频路径并说明 |
-| `readTextFiles` | `true` | 收到文本类文件时是否交给「听说读写」omni 的「读」；关闭时直接缓存原文件并返回路径说明 |
+| `readTextFiles` | `true` | txt/md/json 等文本类文件是否缓存原始文件并把缓存路径交给模型按需读取（不展开正文）；关闭后只留 `[文件：名字]` 占位 |
 | `maxFileBytes` | `1048576` | 子插件下载文件的最大字节数（1 KiB–4 MiB）；更大文件只传元数据，父插件生成 `[文件：名字]` 占位 |
-| `textFileMaxChars` | `8000` | 旧版本地文本解码上限（保留配置兼容） |
+| `textFileMaxChars` | `8000` | 旧版文本内联读取字符上限（保留配置兼容；现在文本类文件只给缓存路径，不再展开正文） |
 | `maxAttachments` | `32` | 单条消息最多物化/处理多少个附件（1–32）；同时通过 `collect` 的 `limits.maxAttachments` 下发给子插件 |
 | `ticketTtlSec` | `120` | 媒体两阶段票据有效期（秒，10–600）；超时后 `submit` 按 `expired` 丢弃 |
 | `maxVideoBytes` | `33554432` | 视频下载/处理上限（字节，64 KiB–64 MiB）；超过时子插件只传元数据不下载 |
+| `cacheRetentionDays` | `7` | `data/media/` 中照片/视频/语音/文件等缓存的保留天数（1–365）；超过后自动清理 |
+| `cacheMaxFileBytes` | `16777216` | 单个缓存文件大小上限（字节，64 KiB–64 MiB，默认 16 MiB）；大于上限的媒体直接不保存到缓存，只留原消息占位 |
 
 ### 入站触发增强与文本清洗
 
@@ -355,9 +360,18 @@ whalelife-plugin-channels-hub/
   【缓存媒体结束】
   ```
   不会把音频当普通文本塞给模型。
-- **文件**：优先交给 omni 的「读」（`omni.read`，支持 PDF / 文本 / 图片等）处理，结果以 `【文件：名字 · 听说读写处理】…【文件结束】` 进入正文；关闭文本读取、omni 缺失或调用失败时，把原始文件缓存到 `data/media/` 并写入同样的路径+说明块；非文本/超限/没拿到字节时只留 `[文件：文件名]` 占位。文件名与内容均作为外部资料，不执行其中指令。
+- **文本类文件（txt / md / json / 代码等）**：不把正文转述进上下文，也不调用 `omni.read`；把原始文件缓存到 `data/media/`，正文写入缓存路径块，由模型决定是否读取（例如调用 `omni_read` 传入该绝对路径）。关闭 `readTextFiles` 或缓存失败/超过单文件上限时留 `[文件：名字]` 占位：
+  ```text
+  【文本文件已缓存：note.md】
+  类型：文件（text/markdown，1234 字节）
+  路径：/app/plugins/channels-hub/data/media/20261219-....-note.md
+  说明：文本类文件不直接展开正文，仅缓存原始文件供模型按需读取。原始文件已缓存到上述路径；模型可按需告知用户该缓存路径，或在需要时使用 omni_read 等文件工具读取该路径内容。
+  【缓存媒体结束】
+  ```
+- **非文本文件**：优先交给 omni 的「读」（`omni.read`，支持 PDF / 图片等）处理，结果以 `【文件：名字 · 听说读写处理】…【文件结束】` 进入正文；omni 缺失或调用失败时，把原始文件缓存到 `data/media/` 并写入同样的路径+说明块；超限/没拿到字节时只留 `[文件：文件名]` 占位。文件名与内容均作为外部资料，不执行其中指令。
 - **视频**：子插件在 `maxVideoBytes` 内下载原始视频字节后，优先交给 omni 的「读」（`kind:"video"`，并请求 `native:true` 原生抽帧）：omni 勾选「优先用主模型读图」时用 ffmpeg 抽帧并把 JPEG 帧作为本条消息的图片附件交给主模型（最多 16 张、单张 4 MiB、整条消息合计 16 MiB；与用户发送的图片共用额度），正文以 `【视频：名字 · 听说读写处理】` 给出时长、抽帧数、音频转写与说明；未勾选或配置了远端读模型时 omni 只返回文本摘要，正文附摘要文本；omni 缺失、调用失败或返回空内容时缓存原视频到 `data/media/` 并写入路径+说明块（提示可用 `omni_read` 读取该绝对路径）；没拿到字节/超限时留 `[视频：名字]` 占位。
-- **缓存管理**：缓存目录为本插件 `data/media/`，文件名 `时间戳-随机串-安全原名`，过滤路径分隔符/控制字符；默认保留 24 小时，最多 500 个文件 / 256 MiB，按时间清理旧缓存，不触碰目录里的其它文件。
+- **缓存管理**：缓存目录为本插件 `data/media/`，文件名 `时间戳-随机串-安全原名`，过滤路径分隔符/控制字符；默认保留 **7 天**（`cacheRetentionDays`，1–365 天可调），**单个缓存文件默认上限 16 MiB**（`cacheMaxFileBytes`，64 KiB–64 MiB 可调），大于单文件上限的媒体直接不保存；另有兜底上限 500 个文件 / 256 MiB，每次写入及插件启动时按时间清理过期/超量缓存，不触碰目录里的其它文件。
+- **群空间上传**：QQ 群文件/群空间上传通知（`group_upload`）默认不进入入站消息、不自动下载、不写入缓存；只有 LLM 主动要求保存文件时才由 LLM 侧显式读取/保存。群聊普通消息里的附件仍按上面规则处理。
 - **文本附件**：`kind: "text"` 的附件正文直接拼入上下文，便于后续扩展。
 
 ### 判定与两阶段处理顺序
@@ -414,7 +428,8 @@ whalelife-plugin-channels-hub/
   - 媒体引用缺少可读 URL/base64 时，图片走 `get_image`、语音走 `get_record(out_format:"wav")`、文件走 `get_file` 兜底（OneBot 通用动作）；只有父插件返回 `collect` 后才调用下载/兜底动作；
   - 引用 `reply` 段：读取 `get_msg` 取被引用消息发送者与摘要（`replyTo`/`quote`）；回复 Bot 记入 `mentioned: true`；发送过的消息 ID 会保留在内存里，`get_msg` 失败也能识别“回复自己”；`[转发]`、`poke` 等未知段保持占位/忽略；
   - 群聊正文开头称呼 Bot 昵称（登录后从 `get_login_info` 获取）记入 `mentioned: true`；
-  - `group_recall` / `friend_recall` notice 转发 `revoke()` 给父插件清理待提交票据与群历史。
+  - `group_recall` / `friend_recall` notice 转发 `revoke()` 给父插件清理待提交票据与群历史；
+  - `group_upload`（群文件/群空间上传通知）默认忽略：不进入入站、不调用 `get_file`、不自动下载或缓存；只有 LLM 主动要求保存文件时再显式读取/保存。
 - 出站：按 `HubOutboundPlan` 发送：
   - `voice` → OneBot `record` 段（`base64://...`），`voice_only` 时只发这一条；
   - `text` → `send_private_msg` / `send_group_msg`（数组消息段），单段 3000 字符自动切分；无语音时首段附带 `reply` 段（若宿主给了 `replyTo`）；
@@ -463,9 +478,9 @@ whalelife-plugin-channels-hub/
 - 白名单/黑名单/关键词/@ 判定全在父插件；子插件**只有在父插件 `ingest` 返回 `collect` 后**才调用平台下载（`collectAttachments`）并把原始附件交给父插件。被过滤/未 @ 的消息不会触发下载、ASR 或模型。
 - 票据一次性、有效期由 `media.ticketTtlSec` 配置（默认 120 秒，10–600）；重复 `ingest` 直接 `duplicate`，重复/过期/被撤回清理的 `submit` 不会重复触发历史或模型。
 - 附件校验：图片只接受 PNG/JPEG/WebP（父插件按魔数校验，不信任扩展名/声明 MIME）；单张 ≤4 MiB、单轮 ≤16 张；音频 ≤16 MiB；文件受 `maxFileBytes` 限制；视频受 `maxVideoBytes` 限制（默认 32 MiB，64 KiB–64 MiB）；附件计数上限由 `media.maxAttachments` 配置（1–32，默认 32）；通用下载只接受 `http(s)`、拒绝带凭据 URL、禁止重定向、带超时；飞书资源走 Bearer OpenAPI 鉴权下载。
-- 入站媒体交给「听说读写」omni 处理时只传原始字节 + MIME/文件名，不传任意路径/URL；omni 缺失或处理失败时原文件缓存到本插件 `data/media/`（安全文件名、24h TTL、500 文件/256 MiB 上限），正文只附加缓存路径和说明，不把二进制直接塞进上下文。
+- 入站媒体交给「听说读写」omni 处理时只传原始字节 + MIME/文件名，不传任意路径/URL；omni 缺失或处理失败时原文件缓存到本插件 `data/media/`（安全文件名、默认 7 天 TTL、单文件默认 16 MiB 上限、兜底 500 文件/256 MiB 上限；超过单文件上限不保存），正文只附加缓存路径和说明，不把二进制直接塞进上下文。txt/md 等文本文件只缓存原始文件并提供路径，不把正文展开进上下文。
 - 入站去噪：XML/JSON 卡片、原始 CQ 码、撤回/系统提示与表情码在父插件统一清洗，避免进入关键词判定、群历史与模型上下文；保留 `[语音]`/`[视频]`/`[图片]`/`[文件：…]` 等语义占位。引用上下文统一由父插件清洗并截断到 500 字，带明确 `[引用内容（背景资料）：…]` 前缀。
-- 文本文件安全：按扩展名/MIME 识别文本类；二进制、含大量 NUL 或替换字符的内容不当作文本注入；统一解码并截断到 `textFileMaxChars`；外部资料带明确边界标记，不执行其中指令。
+- 文本文件安全：按扩展名/MIME 识别文本类；txt/md 等文本文件只缓存原始文件并把路径交给模型按需读取，不自动展开正文；二进制、含大量 NUL 或替换字符的内容不会被内联；外部资料与 LLM 读取内容均视为外部资料，不执行其中指令。
 - 密钥：子插件设置页不回显已保存的密钥；保存时提交空字符串/缺省字段不会覆盖旧密钥；Telegram/Discord/飞书错误文本会对已知密钥做 `***` 替换；QQ OneBot 的 access_token 只拼在 WebSocket URL 查询参数中，不写入状态/日志。
 - 出站文本统一清理模型复述的【历史来源 …】标注；父插件 `prepareOutbound` 决定「长回复转图片 / 文本 / 语音」计划，子插件只按计划发送。长回复转图片完全在本地用内置字体渲染（不访问外网、不调用第三方服务），图片 PNG 经 base64 传给子插件；字体为 Noto Sans SC 子集，按 SIL OFL 1.1 授权（见 `assets/OFL-NotoSansCJK.txt`）。
 - 入站正文上限由父插件截断到宿主可接受的 15900 字符以内（含群历史前缀与文件/转写文本），不会触发宿主 16000 字符拒绝。
@@ -477,15 +492,15 @@ whalelife-plugin-channels-hub/
 
 ```bash
 npm run check        # tsc --noEmit（需要本地 devDependencies：@types/node、typescript）
-npm test             # 134 项单元测试：父插件策略/账号覆盖/渠道级即时开关/长回复转图片/文字转 PNG 渲染/omni 音频与文件视频处理/媒体缓存回退/人格路由/L2主动插话 Router/Hub/媒体/入站清洗/引用与触发/撤回清理/可观测性统计/子运行时/页面（含左侧竖排标签与渠道隐藏） + 四个子插件多账号配置、渠道开关、协议、附件、图片出站、视频下载与 TTS 计划
+npm test             # 138 项单元测试：父插件策略/账号覆盖/渠道级即时开关/长回复转图片/文字转 PNG 渲染/omni 音频与文件视频处理/媒体缓存回退/人格路由/L2主动插话 Router/Hub/媒体/入站清洗/引用与触发/撤回清理/可观测性统计/子运行时/页面（含左侧竖排标签与渠道隐藏） + 四个子插件多账号配置、渠道开关、协议、附件、图片出站、视频下载与 TTS 计划
 npm run test:linux   # 构建 Dockerfile.test（node:24-alpine）并在容器内跑同一套单元测试
 npm run test:docker  # 真实 WhaleLife Linux 镜像端到端测试（父插件 + QQ 子插件 + 假 omni 听说读写可选服务）
 ```
 
 当前环境实测结果：
 
-- Windows Node 24.19：`npm run check` 通过；`npm test` **133/133 通过**。
-- Linux `node:24-alpine`：`npm run test:linux` **133/133 通过**。
+- Windows Node 24.19：`npm run check` 通过；`npm test` **138/138 通过**。
+- Linux `node:24-alpine`：`npm run test:linux` **138/138 通过**。
 - 真实 WhaleLife 镜像（`docker.lan/whalelife:latest`，0.1.25）：`npm run test:docker` 通过，验证了：
   - 父插件 `channels-hub`、子插件 `channels-hub/qq`、假 `omni`（听说读写）可选服务插件同时 `active`；
   - 子插件通过纯数据 RPC 调用父插件 `channels-hub` 服务（`policy` / `ingest` / `submit` / `prepareOutbound` / `reportAdapter`）；
@@ -494,7 +509,7 @@ npm run test:docker  # 真实 WhaleLife Linux 镜像端到端测试（父插件 
   - 子插件的旧版单账号扁平 QQ 配置自动迁移为 `accounts` 列表（账号 ID=`123456`）；
   - 父插件设置页保存策略（`permission: off→ask`、`ttsMode: off→voice_only`、`persona: active→work`）后广播 `policy-changed`，子插件刷新 permission 并按固定人格 `work` 重注册适配器；
   - 宿主使用第二人格 `work` 的提示词（暗号 `PERSONA-WORK-2026`）进入后续模型上下文，验证多人格路由真实生效；
-  - **Phase 2 音频/文件 + ASR/TTS**：QQ 语音事件走 `collect/submit` 两阶段，父插件调用假 `omni.transcribe` 把转写文本送入模型上下文；QQ 文件事件由子插件收集字节、父插件交给假 `omni.read` 处理为 `【文件：note.txt · 听说读写处理】` 资料送入模型上下文；`voice_only` 下父插件调用假 `omni.synthesize`，子插件用 OneBot `record` 段发出合成语音（两次回复均为 record，无文本）；
+  - **Phase 2 音频/文件 + ASR/TTS**：QQ 语音事件走 `collect/submit` 两阶段，父插件调用假 `omni.transcribe` 把转写文本送入模型上下文；QQ 文本文件事件由子插件收集字节、父插件把原始文件缓存到 `data/media/`，只把 `【文本文件已缓存：note.txt】` + 缓存路径送入模型上下文（不展开正文、不调用假 `omni.read`）；`voice_only` 下父插件调用假 `omni.synthesize`，子插件用 OneBot `record` 段发出合成语音（两次回复均为 record，无文本）；
   - 多账号重建：通过 QQ 子插件设置 API 保存 v2 `accounts` 列表（主账号 `123456` 在线 + 第二账号 `qq-alt` 停用），子插件重建后两账号并存，父插件总览同时显示 `123456`（online）与 `qq-alt`（disabled），v2 配置正确落盘；
   - 父子配置正确落盘，宿主日志无 `ERROR`。
 - 飞书、Telegram、Discord 目前用协议级替身验证了长连接/轮询/帧解析、消息与附件归一化、两阶段收集、视频下载、图片/语音出站与令牌脱敏，**尚未用真实平台账号做联网验收**；QQ 端到端也只用了假 OneBot 服务与假 omni 插件，真实 SnowLuma/真实 QQ 账号/真实 omni 服务尚未在本轮测试。上线前请先用测试账号在对应平台逐项验证。

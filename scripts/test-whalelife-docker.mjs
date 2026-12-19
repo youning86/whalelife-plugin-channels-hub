@@ -13,7 +13,7 @@
  *     - 假 omni（听说读写）插件作为可选服务提供 transcribe / synthesize / read；
  *     - 注入 QQ 语音：子插件按 collect/submit 收集音频字节 → 父插件 ASR 转写进入模型上下文；
  *       voice_only 下父插件 TTS 合成 WAV → 子插件发 OneBot record 段；
- *     - 注入 QQ 文本文件：子插件收集文件字节 → 父插件交给 omni.read（听说读写）处理为【文件：… · 听说读写处理】资料进入模型上下文 → 同样语音回复。
+ *     - 注入 QQ 文本文件：子插件收集文件字节 → 父插件只把原始文件缓存到 data/media/ 并把缓存路径交给模型（不展开正文、不调用 omni.read）→ 同样语音回复。
  *   - 核对父插件设置页/状态 API、配置落盘与宿主日志无 ERROR。
  *
  * 环境变量：
@@ -210,10 +210,17 @@ async function main() {
     return;
   }
 
-  // 2) 文本文件：父插件交给假 omni.read 处理为【文件：… · 听说读写处理】资料进入模型上下文；同样以语音回复
+  // 2) 文本文件：父插件只缓存原始文件并把缓存路径交给模型（不展开正文、不调用 omni.read）；同样以语音回复
   socket.send(JSON.stringify(privateEvent(505, 200, [{ type: "file", data: { url: "http://127.0.0.1:19003/note.txt", file: "note.txt", name: "note.txt", file_size: 18 } }])));
   await wait(2600);
-  const filePrompt = state.modelPrompts.slice(promptsBefore).find((text) => text.includes("【文件：note.txt · 听说读写处理】") && text.includes("omni文件资料：文件里的内容") && text.includes("PERSONA-WORK-2026"));
+  const filePrompt = state.modelPrompts.slice(promptsBefore).find((text) => {
+    if (!text.includes("【文本文件已缓存：note.txt】") || !text.includes("PERSONA-WORK-2026")) return false;
+    if (text.includes("文件里的内容") || text.includes("omni文件资料：")) return false;
+    const cachedLine = text.split("\\n").find((line) => line.startsWith("路径：/app/plugins/channels-hub/data/media/") && line.endsWith("-note.txt"));
+    return Boolean(cachedLine);
+  });
+  const cachedNoteLine = filePrompt && filePrompt.split("\\n").find((line) => line.startsWith("路径：/app/plugins/channels-hub/data/media/") && line.endsWith("-note.txt"));
+  const cachedNotePath = cachedNoteLine ? cachedNoteLine.slice(3) : null;
   const replies = state.sent.slice(sentBefore).filter((item) => item.action === "send_private_msg" && item.userId === 200);
   const fileRecord = replies[1];
   const recordsOnly = replies.length === 2 && replies.every((item) => item.segments.length === 1 && item.segments[0].type === "record" && item.segments[0].file === "base64://" + TTS_BASE64 && !item.text);
@@ -222,7 +229,7 @@ async function main() {
     ok, phase: "done",
     phase1,
     personaPromptShown,
-    audioPromptShown: Boolean(audioPrompt), filePromptShown: Boolean(filePrompt),
+    audioPromptShown: Boolean(audioPrompt), filePromptShown: Boolean(filePrompt), cachedNotePath,
     replies, modelRequests: state.modelPrompts.length,
     modelPromptsTail: state.modelPrompts.slice(-4).map((text) => text.slice(-400)),
     error: ok ? null : "Phase 2 媒体/ASR/TTS 端到端断言未通过",
@@ -526,7 +533,7 @@ async function main() {
         "second persona prompt (PERSONA-WORK-2026) used in model context",
         "two-phase collect/submit attachment flow for QQ audio and file",
         "parent ASR transcribes audio attachment into model context",
-        "parent reads text file attachment via fake omni.read into model context",
+        "parent caches text file attachment and gives model only the cache path (no inline content)",
         "parent TTS synthesize + QQ record segment outbound (voice_only)",
         "multi-account v2 config rebuild: main account online + second disabled account reported to parent",
         "config persistence", "no ERROR logs",

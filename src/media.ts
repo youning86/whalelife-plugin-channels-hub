@@ -142,19 +142,25 @@ async function cacheFallback(
   mime: string | undefined,
   data: Uint8Array,
   reason: string,
+  style: { heading?: string; hint?: string } = {},
 ): Promise<string> {
   if (!context.cacheMedia) return "";
+  const limit = Number(context.settings.cacheMaxFileBytes);
+  if (Number.isFinite(limit) && limit > 0 && data.length > limit) {
+    context.logger?.info("媒体超过缓存大小上限，不保存到缓存", { kind, filename, bytes: data.length, limit });
+    return "";
+  }
   try {
     const saved = await context.cacheMedia({ bytes: data, filename, ...(mime ? { mime } : {}) });
     if (!saved || typeof saved.path !== "string" || !saved.path) return "";
     stats.cached += 1;
     const label = mediaLabel(kind);
     const type = [mime && mime !== "application/octet-stream" ? mime : "", data.length + " 字节"].filter(Boolean).join("，");
-    const hint = kind === "video"
+    const hint = style.hint ?? (kind === "video"
       ? "模型可按需告知用户该缓存路径，或在具备 omni_read 工具时直接用该绝对路径读取视频（抽帧与音频转写）。"
-      : "模型可按需告知用户该缓存路径，或使用可访问该路径的文件工具查看。";
+      : "模型可按需告知用户该缓存路径，或使用可访问该路径的文件工具查看。");
     return [
-      "【未处理" + label + "已缓存：" + filename + "】",
+      "【" + (style.heading ?? ("未处理" + label + "已缓存")) + "：" + filename + "】",
       "类型：" + label + "（" + type + "）",
       "路径：" + saved.path,
       "说明：" + cleanReason(reason) + "。原始" + label + "已缓存到上述路径；" + hint,
@@ -348,10 +354,26 @@ export async function processAttachments(
         parts.push("[文件：" + name + "]");
         continue;
       }
+      // txt/md 等文本文件不把正文转述进上下文：直接缓存原始文件，只把缓存路径交给模型，由模型决定是否读取。
+      if (isTextLikeFile(name, mime)) {
+        if (!context.settings.readTextFiles) {
+          parts.push("[文件：" + name + "]");
+          continue;
+        }
+        const block = await cacheFallback(
+          context, stats, "file", name, mime, data,
+          "文本类文件不直接展开正文，仅缓存原始文件供模型按需读取",
+          {
+            heading: "文本文件已缓存",
+            hint: "模型可按需告知用户该缓存路径，或在需要时使用 omni_read 等文件工具读取该路径内容。",
+          },
+        );
+        if (block) stats.textFiles += 1;
+        parts.push(block || "[文件：" + name + "]");
+        continue;
+      }
       let failure = "";
-      if (isTextLikeFile(name, mime) && !context.settings.readTextFiles) {
-        failure = "文本文件读取已在媒体设置中关闭";
-      } else if (!context.readMedia) {
+      if (!context.readMedia) {
         failure = "未安装或未启用「听说读写」（omni）插件的「读」";
       } else {
         try {

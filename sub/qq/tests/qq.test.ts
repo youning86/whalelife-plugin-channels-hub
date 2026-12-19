@@ -460,6 +460,17 @@ test("QQ 群触发增强：回复 Bot 视作 @（get_msg 或已发消息 ID）�
   socket.server({ post_type: "notice", notice_type: "friend_recall", user_id: 200, message_id: 90 });
   await flush();
   assert.deepEqual(h.revokes.at(-1), { messageId: "90", conversationId: undefined });
+
+  // 6) 群文件/群空间上传通知默认不进入入站消息、不自动下载或缓存（除非 LLM 后续主动要求保存）
+  const deliveredBeforeUpload = h.delivered.length;
+  const requestsBeforeUpload = socket.json().length;
+  socket.server({
+    post_type: "notice", notice_type: "group_upload", group_id: 999, user_id: 200,
+    file: { id: "group-file-1", name: "群文件.txt", size: 18, busid: 102 },
+  });
+  await flush();
+  assert.equal(h.delivered.length, deliveredBeforeUpload, "group_upload 不触发入站派发/采集/缓存");
+  assert.equal(socket.json().length, requestsBeforeUpload, "group_upload 不触发 get_file 等下载动作");
   h.client.stop();
 });
 
