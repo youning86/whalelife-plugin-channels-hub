@@ -23,7 +23,7 @@ function setup() {
   return { env, hub, changed, get saved() { return saved; } };
 }
 
-test("父插件设置页注册在 /plugins/channels-hub/，包含四类渠道与全部统一策略字段", async () => {
+test("父插件设置页注册在 /plugins/channels-hub/，包含七类渠道与全部统一策略字段", async () => {
   const { env } = setup();
   assert.equal(env.pages.length, 1);
   assert.equal(env.pages[0].path, BASE);
@@ -33,7 +33,7 @@ test("父插件设置页注册在 /plugins/channels-hub/，包含四类渠道与
   assert.deepEqual(env.apis.map((api) => api.path).sort(), [BASE + "api/config", BASE + "api/status"]);
   const page = await callHandler(env.pages[0].handler, { method: "GET" });
   assert.equal(page.status, 200);
-  for (const label of ["消息渠道中心", "主插件媒体处理", "音频自动转文字", "文本类文件只缓存原始文件并返回路径（由模型按需读取）", "缓存保留天数（1–365，默认 7）", "单个缓存文件大小上限（字节，64 KiB–64 MiB，默认 16 MiB）", "单轮最大附件数（1–32）", "媒体票据有效期（秒，10–600）", "视频下载/处理上限（字节，64 KiB–64 MiB）", "语音回复（父插件 TTS）", "自主选择（由 Agent 决定文字或语音，语音失败回退文字）", "channels_hub_reply_mode", "长回复转图片字数阈值（50–5000）", "启用超长回复转图片", "转图片时同时发送文字版", "QQ（OneBot 11）", "飞书", "Telegram", "Discord", "用户白名单", "群 / 频道黑名单", "管理员", "屏蔽关键词", "忽略前缀", "权限档位", "群聊只理会 @ 机器人的消息", "启用主动插话 Router（默认关闭）", "主动插话概率（1–100%）", "最少未 @ 消息间隔（0–100）", "同群冷却（秒，0–3600）", "同一发送者冷却（秒，0–3600）", "重连 0 次"]) {
+  for (const label of ["消息渠道中心", "主插件媒体处理", "音频自动转文字", "文本类文件只缓存原始文件并返回路径（由模型按需读取）", "缓存保留天数（1–365，默认 7）", "单个缓存文件大小上限（字节，64 KiB–64 MiB，默认 16 MiB）", "单轮最大附件数（1–32）", "媒体票据有效期（秒，10–600）", "视频下载/处理上限（字节，64 KiB–64 MiB）", "语音回复（父插件 TTS）", "自主选择（由 Agent 决定文字或语音，语音失败回退文字）", "channels_hub_reply_mode", "长回复转图片字数阈值（50–5000）", "启用超长回复转图片", "转图片时同时发送文字版", "QQ（OneBot 11）", "QQ 官方机器人", "钉钉", "KOOK", "飞书", "Telegram", "Discord", "用户白名单", "群 / 频道黑名单", "管理员", "屏蔽关键词", "忽略前缀", "权限档位", "群聊只理会 @ 机器人的消息", "启用主动插话 Router（默认关闭）", "主动插话概率（1–100%）", "最少未 @ 消息间隔（0–100）", "同群冷却（秒，0–3600）", "同一发送者冷却（秒，0–3600）", "重连 0 次"]) {
     assert.ok(page.body.includes(label), "页面应包含：" + label);
   }
   assert.ok(page.body.includes("/plugins/channels-hub/"));
@@ -48,20 +48,20 @@ test("渠道卡片标签页：默认策略与每个已配置账号合并到同�
   await hub.reportAdapter({ channel: "telegram", account: "tg-1", state: "online" });
   const page = await callHandler(env.pages[0].handler, { method: "GET" });
   assert.equal(page.status, 200);
-  // 四个渠道各一张卡片（默认策略与账号不再拆成独立 fieldset）
-  assert.equal((page.body.match(/class="channel-card"/g) ?? []).length, 4);
+  // 七个渠道各一张卡片（默认策略与账号不再拆成独立 fieldset）
+  assert.equal((page.body.match(/class="channel-card"/g) ?? []).length, 7);
   assert.equal(page.body.includes("<fieldset class=\"account\""), false);
-  // 左侧竖向平铺标签：概览 / 媒体处理 / 四个渠道
+  // 左侧竖向平铺标签：概览 / 媒体处理 / 七个渠道
   assert.ok(page.body.includes("<div class=\"layout\">"));
   assert.ok(page.body.includes("class=\"side-tabs\" role=\"tablist\" aria-label=\"消息渠道中心分类\" aria-orientation=\"vertical\""));
   const sideKeys = [...page.body.matchAll(/<button[^>]*class="side-tab"[^>]*data-side-tab="([^"]+)"/g)].map((match) => match[1]);
-  assert.deepEqual(sideKeys, ["overview", "media", "qq", "feishu", "telegram", "discord"]);
-  for (const label of ["概览", "媒体处理", "图片 · 语音 · 文件 · 视频", "OneBot 11 · 策略与账号", "开放平台 · 策略与账号", "Bot API · 策略与账号", "Gateway · 策略与账号"]) {
+  assert.deepEqual(sideKeys, ["overview", "media", "qq", "qqofficial", "dingtalk", "kook", "feishu", "telegram", "discord"]);
+  for (const label of ["概览", "媒体处理", "图片 · 语音 · 文件 · 视频", "OneBot 11 · 策略与账号", "官方机器人 · 策略与账号", "Stream 机器人 · 策略与账号", "开黑啦 · 策略与账号", "开放平台 · 策略与账号", "Bot API · 策略与账号", "Gateway · 策略与账号"]) {
     assert.ok(page.body.includes(label), "侧栏应包含：" + label);
   }
   // 默认只展开概览面板，其余面板 hidden，由脚本切换
   assert.ok(page.body.includes("id=\"panel_overview\" class=\"card side-panel\" data-side-panel=\"overview\" role=\"tabpanel\" aria-labelledby=\"navtab_overview\">"));
-  for (const key of ["media", "qq", "feishu", "telegram", "discord"]) {
+  for (const key of ["media", "qq", "qqofficial", "dingtalk", "kook", "feishu", "telegram", "discord"]) {
     assert.match(page.body, new RegExp("id=\"panel_" + key + "\" class=\"card side-panel\" data-side-panel=\"" + key + "\"[^>]* hidden>"));
   }
   assert.ok(page.body.includes("data-channel-dot=\"qq\""));
@@ -116,7 +116,7 @@ test("渠道级开关隐藏左侧标签：禁用渠道不出现在左侧竖向�
     assert.match(page.body, new RegExp("id=\"navtab_" + channel + "\"[^>]* hidden>"));
     assert.match(page.body, new RegExp("id=\"panel_" + channel + "\"[^>]* hidden>"));
   }
-  for (const channel of ["feishu", "discord"]) {
+  for (const channel of ["qqofficial", "dingtalk", "kook", "feishu", "discord"]) {
     assert.doesNotMatch(page.body, new RegExp("id=\"navtab_" + channel + "\"[^>]* hidden>"));
   }
   assert.ok(page.body.includes(".side-tab[hidden]{display:none}"));
@@ -136,7 +136,7 @@ test("渠道级开关隐藏左侧标签：禁用渠道不出现在左侧竖向�
   assert.match(again.body, /id="navtab_telegram"[^>]* hidden>/);
 });
 
-test("保存配置合并四个渠道的字段，收敛后落盘并广播策略变更", async () => {
+test("保存配置合并七个渠道的字段，收敛后落盘并广播策略变更", async () => {
   const state = setup();
   const { env, hub, changed } = state;
   const configApi = env.apis.find((api) => api.path === BASE + "api/config")!;
@@ -188,7 +188,7 @@ test("保存配置合并四个渠道的字段，收敛后落盘并广播策略�
   assert.equal(persisted.media.cacheRetentionDays, 3);
   assert.equal(persisted.media.cacheMaxFileBytes, 131072);
   assert.equal(persisted.channels.qq.activeInterjectChance, 25);
-  assert.deepEqual(changed, [["qq", "feishu", "telegram", "discord"]]);
+  assert.deepEqual(changed, [["qq", "qqofficial", "dingtalk", "kook", "feishu", "telegram", "discord"]]);
   // 再次提交只改一个字段，不应把上次的 admins 清空
   const second = await callHandler(configApi.handler, { body: { channels: { qq: { rateLimitMax: 5 } } } });
   assert.equal(second.json.ok, true);

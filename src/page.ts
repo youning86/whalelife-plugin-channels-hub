@@ -512,6 +512,18 @@ const SIDE_TABS: SideTab[] = [
     icon: "<path d=\"M21 11.5a8.4 8.4 0 0 1-8.5 8.5H5l-2 2v-6.5a8.5 8.5 0 1 1 18-4.5Z\"/>",
   },
   {
+    key: "qqofficial", label: "QQ 官方", sub: "官方机器人 · 策略与账号",
+    icon: "<rect x=\"4\" y=\"6\" width=\"16\" height=\"12\" rx=\"3\"/><circle cx=\"9\" cy=\"12\" r=\"1\"/><circle cx=\"15\" cy=\"12\" r=\"1\"/><path d=\"M9 17h6\"/>",
+  },
+  {
+    key: "dingtalk", label: "钉钉", sub: "Stream 机器人 · 策略与账号",
+    icon: "<path d=\"M12 3a8 8 0 0 0-8 8c0 3 2 5.5 5 7l3 3 3-3c3-1.5 5-4 5-7a8 8 0 0 0-8-8Z\"/><path d=\"M9 11h6M9 14h4\"/>",
+  },
+  {
+    key: "kook", label: "KOOK", sub: "开黑啦 · 策略与账号",
+    icon: "<path d=\"M5 9h14v8a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2Z\"/><path d=\"M4 7 8 4h8l4 3\"/><circle cx=\"9.5\" cy=\"13\" r=\"1\"/><circle cx=\"14.5\" cy=\"13\" r=\"1\"/>",
+  },
+  {
     key: "feishu", label: "飞书", sub: "开放平台 · 策略与账号",
     icon: "<path d=\"m12 3 9 5-9 5-9-5Z\"/><path d=\"m3 13 9 5 9-5\"/><path d=\"m3 17 9 5 9-5\"/>",
   },
@@ -583,12 +595,12 @@ function html(hub: Hub, status: HubStatus, personas: PersonaOption[]): string {
     "<aside class=\"side-tabs\" role=\"tablist\" aria-label=\"消息渠道中心分类\" aria-orientation=\"vertical\">", sideTabButtons, "</aside>",
     "<div class=\"content\">",
     "<header class=\"page-head\"><h1>消息渠道中心</h1>",
-    "<p class=\"muted\">父插件统一处理多账号路由、人格路由、去重、白名单/黑名单、群聊 @ 触发与历史回溯、关键词过滤、限频、权限档位与媒体/TTS；QQ、飞书、Telegram、Discord 子插件只负责平台协议收发与原始内容归一化。</p></header>",
+    "<p class=\"muted\">父插件统一处理多账号路由、人格路由、去重、白名单/黑名单、群聊 @ 触发与历史回溯、关键词过滤、限频、权限档位与媒体/TTS；QQ（OneBot 11）、QQ 官方机器人、钉钉、KOOK、飞书、Telegram、Discord 子插件只负责平台协议收发与原始内容归一化。</p></header>",
     sidePanel("overview", "概览", overviewBody, true),
     sidePanel("media", "主插件媒体处理（所有渠道共用）", mediaSettings(hub.settings.media)),
     ...channelPanels,
     "<div class=\"row savebar\"><button class=\"primary\" id=\"save\" type=\"submit\">保存全部策略</button><span id=\"saveResult\" class=\"hint\"></span></div>",
-    "<p class=\"hint\">左侧竖排标签页在概览、媒体处理与四个渠道之间切换；每个渠道是一张卡片，用卡片顶部标签页在「渠道默认策略」与各已配置账号之间切换，新增/删除账号后刷新本页会自动增减账号标签页。保存后父插件会广播 <code>plugin:channels-hub:policy-changed</code>，各子插件重新读取 permission 与 persona 并在必要时重注册适配器。账号级覆盖优先于渠道默认策略；勾选「继承渠道默认策略」会删除覆盖。配置只保存在父插件自己的 <code>data/config.json</code>。</p>",
+    "<p class=\"hint\">左侧竖排标签页在概览、媒体处理与七个渠道之间切换；每个渠道是一张卡片，用卡片顶部标签页在「渠道默认策略」与各已配置账号之间切换，新增/删除账号后刷新本页会自动增减账号标签页。保存后父插件会广播 <code>plugin:channels-hub:policy-changed</code>，各子插件重新读取 permission 与 persona 并在必要时重注册适配器。账号级覆盖优先于渠道默认策略；勾选「继承渠道默认策略」会删除覆盖。配置只保存在父插件自己的 <code>data/config.json</code>。</p>",
     "</div></div></form><script>", scriptFor(status), "</script></body></html>",
   ].join("");
 }

@@ -1,0 +1,6 @@
+id: kook
+name: KOOK
+description: 消息渠道中心的 KOOK（开黑啦）子插件：通过 KOOK 开放平台 WebSocket 网关接收服务器频道与私聊消息，并用 v3 REST API 发送 KMarkdown、图片与语音；过滤、白名单、群聊触发、限频与权限由父插件统一处理。
+version: 0.1.0
+apiVersion: "1.0.0"
+depends: [web, channels, channels-hub]

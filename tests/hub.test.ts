@@ -339,7 +339,7 @@ test("updateSettings 持久化、收敛并触发 onPolicyChanged；policy 返回
   assert.deepEqual(next.channels.qq.admins, ["u1"]);
   assert.equal(box.saved?.channels.qq.permission, "full");
   assert.equal(changed.length, 1);
-  assert.equal(changed[0].length, 4);
+  assert.equal(changed[0].length, 7);
   assert.equal(hub.policy("feishu").permission, "ask");
 });
 
