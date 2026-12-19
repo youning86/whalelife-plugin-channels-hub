@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "WhaleLife 多渠道消息插件：父插件统一过滤与权限，QQ（OneBot 11 / 官方机器人）/ 钉钉 / KOOK / 飞书 / Telegram / Discord 以子插件接入",
+  "description": "WhaleLife 多渠道消息插件：父插件统一过滤与权限，QQ（OneBot 11 / 官方机器人）/ KOOK / 飞书 / Telegram / Discord 以子插件接入",
   "license": "AGPL-3.0-only",
   "engines": {
     "node": ">=24"

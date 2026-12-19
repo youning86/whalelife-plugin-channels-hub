@@ -16,12 +16,11 @@
  * 子插件只做平台协议收发与消息归一化。
  */
 
-export type ChannelId = "qq" | "qqofficial" | "dingtalk" | "kook" | "feishu" | "telegram" | "discord";
-export const CHANNEL_IDS: readonly ChannelId[] = ["qq", "qqofficial", "dingtalk", "kook", "feishu", "telegram", "discord"] as const;
+export type ChannelId = "qq" | "qqofficial" | "kook" | "feishu" | "telegram" | "discord";
+export const CHANNEL_IDS: readonly ChannelId[] = ["qq", "qqofficial", "kook", "feishu", "telegram", "discord"] as const;
 export const CHANNEL_LABELS: Record<ChannelId, string> = {
   qq: "QQ（OneBot 11）",
   qqofficial: "QQ 官方机器人",
-  dingtalk: "钉钉",
   kook: "KOOK",
   feishu: "飞书",
   telegram: "Telegram",

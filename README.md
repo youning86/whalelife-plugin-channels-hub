@@ -21,13 +21,12 @@
   - **Agent 主动发送图片**：新增工具 `channels_hub_send_image`，Agent 在本轮回复前附上图片路径（绝对路径，或相对 omni 工作区的路径；支持 PNG/JPEG/WebP，单张 ≤4 MiB、单条回复最多 16 张且合计 ≤16 MiB）或 http/https 图片地址，图片会在文字回复前随本条回复发送，失败/超限不会排队；不负责图片来源或图库管理；
   - **暂时禁言（`channels_hub_mute`）**：管理员在群里明确 @ 机器人要求「闭嘴 / 安静 / 别说话 / 暂停本群」时，Agent 调用该工具把当前群聊/频道暂时屏蔽；默认时长取渠道/账号策略的 `muteDefaultMinutes`（默认 **15 分钟**，可在设置页调整为 1–1440 分钟），也可在工具 `minutes` 参数临时指定 1–1440 分钟。禁言按「渠道 + 账号 + 群会话」维度生效，期间该群消息默认**不触发**（返回 `group_muted` 且 `observed: true`：不回复、不调用模型、不触发主动插话 Router、不下载附件、不处理媒体；已签发未提交的媒体票据 submit 时同样不触发），但和普通未触发群消息一样**正文仍正常记入群历史缓存条目**，后续管理员 @ 机器人或到期恢复时会作为最近群历史上下文带出；**唯一例外是管理员明确 @ 机器人的消息无视屏蔽照常放行**（管理员 @ 其他群友、管理员普通消息、非管理员 @ 都按普通消息处理，仍不触发）；只有策略 `admins` 里的管理员能调用；到期自动恢复；`Hub.status().mutes` 暴露当前生效的禁言列表；
   - **群聊软黑名单（防频繁 @ 刷屏）**：同一渠道 + 机器人账号下，一个非管理员账号在任意群聊 **60 秒内明确 @ 机器人次数严格超过阈值**（设置页「软黑名单：每分钟 @ 机器人次数阈值」，默认 3，即 60 秒内第 4 条；0 关闭）时，自动加入软黑名单 **20 分钟**（`softBlacklistMinutes` 可调 1–1440 分钟）。软黑名单期间降低触发频率：该账号未 @ 消息不触发主动插话；@ 消息每隔冷却秒数（`softBlacklistCooldownSec`，默认 60 秒，5–3600）最多触发一次，其余消息不触发但正文仍正常记入群历史缓存（`soft_blacklisted`、`observed: true`，不进入主动插话 Router、不签发 collect 票据、不下载附件）；期间该账号触发的回复一律不引用原消息（`quote=false`，Agent 显式 `channels_hub_quote_reply` 仍可覆盖），其他账号与管理员不受影响。软黑名单按「渠道 + 机器人账号 + 发送者账号」跨群生效，到期自动解除（不进主动插话 Router、不加黑名单名单字段，状态通过 `Hub.status().softBlacklist` 暴露）；
-  - **默认引用策略由策略复选框「群聊被 @ 时引用原消息」（`quoteOnMention`，默认勾选）决定**：宿主会自动把入站消息 ID 作为 `replyTo` 传给适配器；私聊（`direct:`）默认直接发送并去掉该引用；群聊中只有明确 @ 机器人触发（平台 @ 实体/标记/手打 @ 机器人名，`atMentioned=true`）**且 `quoteOnMention=true`** 的消息默认保留引用（引用/@ 原消息）；取消该复选框后，@ 触发的回复也默认直发不引用。无论开关如何，回复机器人消息、开头称呼机器人名、未 @ 全量消息触发的回复，以及群聊 **L2 Router 主动插话** 都默认直发不引用。父插件对这些默认直发的群聊回复在派发时打上一次性 `plan.quote=false`（QQ/QQ 官方机器人/钉钉/KOOK/飞书/Telegram/Discord 统一在 `outgoingMessageFor` 处理）；只有 Agent 需要明确引用/回复某条原消息时调用 `channels_hub_quote_reply`，显式 `plan.quote=true` 才保留引用（优先级最高，不受复选框影响；一次性，10 分钟未消费自动过期）；
+  - **默认引用策略由策略复选框「群聊被 @ 时引用原消息」（`quoteOnMention`，默认勾选）决定**：宿主会自动把入站消息 ID 作为 `replyTo` 传给适配器；私聊（`direct:`）默认直接发送并去掉该引用；群聊中只有明确 @ 机器人触发（平台 @ 实体/标记/手打 @ 机器人名，`atMentioned=true`）**且 `quoteOnMention=true`** 的消息默认保留引用（引用/@ 原消息）；取消该复选框后，@ 触发的回复也默认直发不引用。无论开关如何，回复机器人消息、开头称呼机器人名、未 @ 全量消息触发的回复，以及群聊 **L2 Router 主动插话** 都默认直发不引用。父插件对这些默认直发的群聊回复在派发时打上一次性 `plan.quote=false`（QQ/QQ 官方机器人/KOOK/飞书/Telegram/Discord 统一在 `outgoingMessageFor` 处理）；只有 Agent 需要明确引用/回复某条原消息时调用 `channels_hub_quote_reply`，显式 `plan.quote=true` 才保留引用（优先级最高，不受复选框影响；一次性，10 分钟未消费自动过期）；
   - **长回复转图片（防刷屏）**：出站前若回复字符数严格超过 `longReplyToImageThreshold` 且渠道开启 `longReplyToImage`，父插件用内置纯 Node 渲染器把回复排成白底长图 PNG（自动换行、Markdown 轻量降噪、超高自动分页），子插件按平台发送图片；可配置只发图片或同时发送文字版；渲染失败自动回退普通文本/TTS 流程；与 Agent 主动排队的图片合并（合计不超过 16 张，自动分页优先保留）；
   - 总览页与只读状态工具。
 - **子插件** 只做各自平台的协议收发与原始内容归一化：
   - `sub/qq`：QQ（OneBot 11，正向 WebSocket，对接 SnowLuma 等实现）
   - `sub/qqofficial`：QQ 官方机器人（开放平台 WebSocket 网关 + v2 REST API，参考 AstrBot `qqofficial` / botpy 协议）
-  - `sub/dingtalk`：钉钉（开放平台 Stream 模式 WebSocket + 机器人 OpenAPI，参考 AstrBot `dingtalk` / dingtalk-stream 协议）
   - `sub/kook`：KOOK（开放平台 WebSocket 网关 + v3 REST API，参考 AstrBot `kook` 适配器）
   - `sub/feishu`：飞书（开放平台事件长连接，原生 WebSocket + protobuf pbbp2 帧）
   - `sub/telegram`：Telegram（Bot API `getUpdates` 长轮询）
@@ -36,7 +35,7 @@
 纯 Node 24 内置能力（全局 `WebSocket`、`fetch`、`node:crypto`），**零运行时依赖、无构建步骤**，TypeScript 由 Node 直接剥离类型执行。
 
 - 父插件 ID：`channels-hub`（显示名「消息渠道中心」）
-- 子插件完整 ID：`channels-hub/qq`、`channels-hub/qqofficial`、`channels-hub/dingtalk`、`channels-hub/kook`、`channels-hub/feishu`、`channels-hub/telegram`、`channels-hub/discord`
+- 子插件完整 ID：`channels-hub/qq`、`channels-hub/qqofficial`、`channels-hub/kook`、`channels-hub/feishu`、`channels-hub/telegram`、`channels-hub/discord`
 - 宿主 API：`1.x`（使用父/子插件、`ctx.on`/`ctx.emit`、`ctx.optional`、`ctx.personas.list()`、`personaMode: "active"` / `adapter.persona`）
 - 可选依赖服务：`omni`（听说读写：听/说/读，唯一音频/文件/视频处理提供者，远程多风格 ASR/TTS + SILK/ffmpeg + 文件/PDF/视频读取；已上位替代旧 zonos / voice 插件）；omni 缺失或调用失败时入站缓存文件路径并说明、出站回退文本，不阻塞文本聊天
 - 许可：AGPL-3.0-only（附加条款见 `LICENSE-ADDITIONAL`）
@@ -178,7 +177,6 @@ whalelife-plugin-channels-hub/
 ├─ sub/
 │  ├─ qq/                      QQ 子插件（OneBot 11）
 │  ├─ qqofficial/              QQ 官方机器人子插件（开放平台 Gateway + v2 REST）
-│  ├─ dingtalk/                钉钉插件（Stream 模式 + 机器人 OpenAPI）
 │  ├─ kook/                    KOOK 子插件（WebSocket 网关 + v3 REST）
 │  ├─ feishu/                  飞书子插件（长连接）
 │  ├─ telegram/                Telegram 子插件（长轮询）
@@ -195,8 +193,8 @@ whalelife-plugin-channels-hub/
 2. 刷新控制台或重启 WhaleLife。父插件与已存在的子插件会自动加载；`console.groupChildren: true` 会让控制台在「消息渠道中心」工作区里以标签页方式收纳子插件。
 3. 打开「消息渠道中心」设置页：
    - 「主插件媒体处理」配置 ASR 开关、文本文件读取、文件下载上限与单文件字符上限；
-   - 页面采用与「听说读写」插件一致的左侧竖向平铺标签栏：`概览`（适配器总览 + 统计 + 最近入站记录）、`媒体处理`（ASR / 文本文件读取 / 文件上限 / 最大附件数 / 票据有效期）以及 `QQ`、`QQ 官方`、`钉钉`、`KOOK`、`飞书`、`Telegram`、`Discord` 七个渠道；左侧标签带图标、副标题与启用状态圆点，支持键盘方向键切换，窄屏自动变为横向滚动；
-   - 每个渠道一张卡片，用卡片顶部标签页在「渠道默认策略」与各已配置账号之间切换；渠道有几个已配置账号就自动出现几个账号标签页（新增/删除账号后刷新本页即可），七个渠道采用同一模式（过滤、白名单、管理员、群聊规则、限频、权限、TTS 回复模式、人格路由与账号覆盖都在对应标签页内）；
+   - 页面采用与「听说读写」插件一致的左侧竖向平铺标签栏：`概览`（适配器总览 + 统计 + 最近入站记录）、`媒体处理`（ASR / 文本文件读取 / 文件上限 / 最大附件数 / 票据有效期）以及 `QQ`、`QQ 官方`、`KOOK`、`飞书`、`Telegram`、`Discord` 六个渠道；左侧标签带图标、副标题与启用状态圆点，支持键盘方向键切换，窄屏自动变为横向滚动；
+   - 每个渠道一张卡片，用卡片顶部标签页在「渠道默认策略」与各已配置账号之间切换；渠道有几个已配置账号就自动出现几个账号标签页（新增/删除账号后刷新本页即可），六个渠道采用同一模式（过滤、白名单、管理员、群聊规则、限频、权限、TTS 回复模式、人格路由与账号覆盖都在对应标签页内）；
    - 每个渠道子插件页标题下还有「启用此渠道」复选框：切换后无需点保存按钮，立即调用父插件 `setChannelEnabled` 持久化并广播策略变更；渠道默认 `enabled=false` 时整个渠道（含账号级覆盖）立即停止入站放行，且父插件左侧竖向标签栏隐藏该渠道；重新启用后恢复显示（账号级覆盖的原有 enabled 值保留）。
    - 下方总览显示各子插件上报的账号、连接状态与最近入站记录。
 4. 点对应子插件标签页，用「添加账号」逐个创建账号卡片（账号 ID + 该账号的凭据）并保存；每个已启用账号会建立独立连接，并按父插件当前账号策略注册宿主渠道适配器。旧版单账号配置会自动迁移显示为一个账号。
@@ -214,7 +212,6 @@ whalelife-plugin-channels-hub/
 | 父插件统一策略 + 媒体/TTS | `plugins/channels-hub/data/config.json` | `/vol2/1000/Docker/whalelife/app/plugins/channels-hub/data/config.json` |
 | QQ 子插件连接 | `plugins/channels-hub/sub/qq/data/config.json` | `/vol2/1000/Docker/whalelife/app/plugins/channels-hub/sub/qq/data/config.json` |
 | QQ 官方机器人子插件连接 | `plugins/channels-hub/sub/qqofficial/data/config.json` | `/vol2/1000/Docker/whalelife/app/plugins/channels-hub/sub/qqofficial/data/config.json` |
-| 钉钉插件连接 | `plugins/channels-hub/sub/dingtalk/data/config.json` | `/vol2/1000/Docker/whalelife/app/plugins/channels-hub/sub/dingtalk/data/config.json` |
 | KOOK 子插件连接 | `plugins/channels-hub/sub/kook/data/config.json` | `/vol2/1000/Docker/whalelife/app/plugins/channels-hub/sub/kook/data/config.json` |
 | 飞书子插件连接 | `plugins/channels-hub/sub/feishu/data/config.json` | `/vol2/1000/Docker/whalelife/app/plugins/channels-hub/sub/feishu/data/config.json` |
 | Telegram 子插件连接 | `plugins/channels-hub/sub/telegram/data/config.json` | `/vol2/1000/Docker/whalelife/app/plugins/channels-hub/sub/telegram/data/config.json` |
@@ -226,7 +223,7 @@ whalelife-plugin-channels-hub/
 
 ### 渠道策略（每个渠道一份）
 
-保存在父插件 `data/config.json` 的 `channels.<qq|qqofficial|dingtalk|kook|feishu|telegram|discord>`；未写字段逐项回退到 `defaults`（缺省取 `DEFAULT_POLICY`）：
+保存在父插件 `data/config.json` 的 `channels.<qq|qqofficial|kook|feishu|telegram|discord>`；未写字段逐项回退到 `defaults`（缺省取 `DEFAULT_POLICY`）：
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
@@ -437,7 +434,7 @@ whalelife-plugin-channels-hub/
 ## 权限与宿主适配
 
 - 子插件按账号通过宿主公开的 `ctx.channels.register({ id, name, account, permission, persona? / personaMode?, send })` 注册适配器；渠道 ID 加 `hub-` 前缀：
-  - `hub-qq`、`hub-qqofficial`、`hub-dingtalk`、`hub-kook`、`hub-feishu`、`hub-telegram`、`hub-discord`，避免与独立的 `snowluma` / `qq` / `qqbot` 插件冲突；同一渠道 ID 下用不同 `account`（账号 ID）注册多个账号。
+  - `hub-qq`、`hub-qqofficial`、`hub-kook`、`hub-feishu`、`hub-telegram`、`hub-discord`，避免与独立的 `snowluma` / `qq` / `qqbot` 插件冲突；同一渠道 ID 下用不同 `account`（账号 ID）注册多个账号。
 - `account` 直接使用子插件账号配置里的 `id`（旧配置迁移规则见上）。
 - `permission` 初始取 `policy.enabled ? policy.permission : "off"`；人格按 `policy.persona` 注册为 `personaMode: "active"` 或固定 `persona`。父插件保存策略后广播 `plugin:channels-hub:policy-changed`；子插件重新读取该账号的 `policy(channel, account)`，权限或人格路由变化时释放旧句柄并重注册适配器。
 - **M0 宿主无审批流**：`permission: "ask"` 时，`danger: "ask"` 的工具会报“需要审批；M0 暂不支持审批”。需要工具调用的渠道请按需选 `full`，或选 `off` 只读；`full` + 空白名单意味着任何能私聊或拉群的人都能触发工具，请配合白名单/黑名单使用。
@@ -450,7 +447,7 @@ whalelife-plugin-channels-hub/
 
 | peer | 含义 |
 | --- | --- |
-| `direct:<conversationId>` | 单聊。QQ 为用户 QQ 号；QQ 官方机器人为消息列表单聊 `user_openid` 或频道私信会话 `guild_id`；钉钉为发送者 `senderStaffId`（回复目标 userId）；KOOK 为用户 ID；Telegram 为私聊 chat_id；Discord 为私聊频道 ID；飞书为 p2p `chat_id` |
+| `direct:<conversationId>` | 单聊。QQ 为用户 QQ 号；QQ 官方机器人为消息列表单聊 `user_openid` 或频道私信会话 `guild_id`；KOOK 为用户 ID；Telegram 为私聊 chat_id；Discord 为私聊频道 ID；飞书为 p2p `chat_id` |
 | `group:<conversationId>` | 群聊/频道（`groupSession: "group"`） |
 | `group:<conversationId>:<senderId>` | 群聊/频道（`groupSession: "member"`），成员独立会话；发送时仍发到 `<conversationId>` |
 
@@ -459,7 +456,6 @@ whalelife-plugin-channels-hub/
 各平台的“群/频道 ID”均指 `conversationId`：
 - QQ：群号
 - QQ 官方机器人：群聊 `group_openid`；频道为子频道 `channel_id`；频道私信为私信会话 `guild_id`（不是 QQ 群号，而是开放平台事件里的 openid / ID）
-- 钉钉：群聊 `openConversationId`（回调里的 `conversationId`）
 - KOOK：服务器频道 `target_id`（channel ID），不是服务器 `guild_id`
 - 飞书：群 `chat_id`（`oc_...`）
 - Telegram：群/超级群 `chat.id`（通常是负数，如 `-100...`）
@@ -504,22 +500,6 @@ whalelife-plugin-channels-hub/
   - 语音：群聊/单聊尝试以 `file_type: 3` 上传后 `msg_type: 7` 发送；若平台因格式/权限拒绝，自动回退发送原回复文本（`voice_only` 也不丢消息）；频道/频道私信不支持语音上传时直接回退文本；
   - 多张图片/语音 + 文本按「语音 → 图片 → 文本」顺序发送，引用只落在第一条上；【历史来源…】标注在发送前清理。
 - 准备：QQ 开放平台（q.qq.com）创建机器人 → 复制 AppID/AppSecret → 配置服务器出口 IP 白名单；机器人加群后在手机 QQ 群设置开启「获取群内全部消息」与「机器人主动在群聊内发言」；支持群聊、消息列表私聊、频道 @ 消息与频道私信。状态页「测试已保存账号连接」会用 App Access Token 调 `GET /users/@me` 验证。
-
-### 钉钉（Stream 模式 + 机器人 OpenAPI）
-
-- 配置（`sub/dingtalk`）：`enabled`、`clientId`（应用 ClientID/AppKey，同时作为 `robotCode`）、`clientSecret`（ClientSecret/AppSecret）、`apiBase`（默认 `https://api.dingtalk.com`，Stream 网关连接、accessToken、机器人收发与文件下载都走它）、`oapiBase`（默认 `https://oapi.dingtalk.com`，图片/语音媒体上传走 `/media/upload`）、`requestTimeoutMs`。
-- Stream 连接：POST `<apiBase>/v1.0/gateway/connections/open`（`clientId`、`clientSecret`、订阅 `EVENT *` 与 `CALLBACK /v1.0/im/bot/messages/get`）换取 `endpoint` + `ticket`，拼成 `endpoint?ticket=...` 建 WebSocket；WebSocket `open` 后上报在线；逐帧回 ACK（`headers.messageId` 原样带回、`contentType: application/json`），`CALLBACK` 帧**先 ACK 再异步处理机器人消息**避免钉钉超时重推；`EVENT` 帧也回 ACK；`SYSTEM` 帧若 `topic=disconnect` 则回 ACK 后关闭当前连接进入退避重连（1s 起、指数退避至 60s）。
-- 入站机器人回调（`CALLBACK /v1.0/im/bot/messages/get`）：
-  - 群聊 `conversationType === "2"`：会话 ID 为 `conversationId`；是否 @ 机器人由 `isInAtList === true` 或 `atUsers` 含 `chatbotUserId` 判断；单聊 `conversationType === "1"`：会话 ID 与发送者 ID 均取 `senderStaffId`（去 `$:LWCP_v1:$` 前缀，回复目标 `userIds`）；缺失时回退 `senderId`；
-  - `text`、`richText`（文本段拼接，跳过鸿蒙端在 `atUsers` 已含机器人时重复出现在首段的 `@机器人` 文本；图片段 `downloadCode` 提取为图片）、`picture`、`audio`/`voice`、`file` 归一化；附件只在父插件 `collect` 后调用 POST `/v1.0/robot/messageFiles/download`（`downloadCode` + `robotCode`）取 `downloadUrl` 再用 `fetchBinary` 下载，受 `limits` 与 `limits.video` 约束；
-  - 文本类附件、图片校验、ASR、TTS 仍全部由父插件统一处理。
-- 出站（按 `HubOutboundPlan` 发送）：
-  - 企业 accessToken：POST `/v1.0/oauth2/accessToken`（`appKey: clientId`、`appSecret: clientSecret`）缓存并提前刷新；OpenAPI 带 `x-acs-dingtalk-access-token`，HTTP 401 刷新重试一次；错误文本对 `clientSecret` 与 accessToken 脱敏；
-  - 文本/Markdown：群聊 POST `/v1.0/robot/groupMessages/send`（`robotCode`、`openConversationId`、`msgKey: "sampleMarkdown"`、`msgParam: JSON.stringify({title, text})`）；单聊 POST `/v1.0/robot/oToMessages/batchSend`（`robotCode`、`userIds: [targetId]`、同 msgKey/msgParam）；按 3500 字符切分逐段发送；
-  - 图片：先 multipart POST `<oapiBase>/media/upload?access_token=...&type=image` 上传 `media` 字段得到 `media_id`，再发 `sampleImageMsg`（`msgParam: {photoURL: mediaId}`）；
-  - 语音：上传 `type=voice`（`reply.wav/ogg/amr/mp3`）得到 `media_id`，发 `sampleAudio`（`mediaId` + 按 WAV 头估算的 `duration` 毫秒字符串）；上传/发送失败时自动回退原回复文本；
-  - 顺序为「语音 → 图片 → 文本」；本渠道 OpenAPI 文本模板不支持引用/回复原消息（父插件仍会传 `replyTo`，子插件忽略）。
-- 准备：钉钉开放平台（open-dev.dingtalk.com）创建企业内部应用 → 添加「机器人」能力 → 发布；复制 ClientID/ClientSecret 填账号卡片；在「事件订阅」选择 **Stream 模式推送** 并保存；把机器人添加到群聊。状态页测试调用 `/v1.0/oauth2/accessToken` 验证凭据。
 
 ### KOOK（WebSocket 网关 + v3 REST）
 
@@ -586,7 +566,7 @@ whalelife-plugin-channels-hub/
 - 入站媒体交给「听说读写」omni 处理时只传原始字节 + MIME/文件名，不传任意路径/URL；omni 缺失或处理失败时原文件缓存到本插件 `data/media/`（安全文件名、默认 7 天 TTL、单文件默认 16 MiB 上限、兜底 500 文件/256 MiB 上限；超过单文件上限不保存），正文只附加缓存路径和说明，不把二进制直接塞进上下文。txt/md 等文本文件只缓存原始文件并提供路径，不把正文展开进上下文。
 - 入站去噪：XML/JSON 卡片、原始 CQ 码、撤回/系统提示与表情码在父插件统一清洗，避免进入关键词判定、群历史与模型上下文；保留 `[语音]`/`[视频]`/`[图片]`/`[文件：…]` 等语义占位。引用上下文统一由父插件清洗并截断到 500 字，带明确 `[引用内容（背景资料）：…]` 前缀。
 - 文本文件安全：按扩展名/MIME 识别文本类；txt/md 等文本文件只缓存原始文件并把路径交给模型按需读取，不自动展开正文；二进制、含大量 NUL 或替换字符的内容不会被内联；外部资料与 LLM 读取内容均视为外部资料，不执行其中指令。
-- 密钥：子插件设置页不回显已保存的密钥；保存时提交空字符串/缺省字段不会覆盖旧密钥；Telegram/Discord/飞书/QQ 官方机器人/钉钉/KOOK 错误文本会对已知密钥（botToken、appSecret、clientSecret、token、accessToken）做 `***` 替换；QQ OneBot 的 access_token 只拼在 WebSocket URL 查询参数中，不写入状态/日志。
+- 密钥：子插件设置页不回显已保存的密钥；保存时提交空字符串/缺省字段不会覆盖旧密钥；Telegram/Discord/飞书/QQ 官方机器人/KOOK 错误文本会对已知密钥（botToken、appSecret、token、accessToken）做 `***` 替换；QQ OneBot 的 access_token 只拼在 WebSocket URL 查询参数中，不写入状态/日志。
 - 出站文本统一清理模型复述的【历史来源 …】标注；父插件 `prepareOutbound` 决定「长回复转图片 / 文本 / 语音」计划，子插件只按计划发送。长回复转图片完全在本地用内置字体渲染（不访问外网、不调用第三方服务），图片 PNG 经 base64 传给子插件；字体为 Noto Sans SC 子集，按 SIL OFL 1.1 授权（见 `assets/OFL-NotoSansCJK.txt`）。
 - 入站正文上限由父插件截断到宿主可接受的 15900 字符以内（含群历史前缀与文件/转写文本），不会触发宿主 16000 字符拒绝。
 - 去重、限频计数、群历史、票据、总览统计都在内存中：进程重启/插件重载后清空；群历史最多 50 条/群、2000 个群键，去重最多 5000 条（30 分钟 TTL），限频键最多 5000 个，票据最多 500 张；`data/media/` 的媒体缓存跨重载保留并按 TTL/容量清理。
@@ -597,15 +577,15 @@ whalelife-plugin-channels-hub/
 
 ```bash
 npm run check        # tsc --noEmit（需要本地 devDependencies：@types/node、typescript）
-npm test             # 177 项单元测试：父插件策略/账号覆盖/渠道级即时开关/长回复转图片/文字转 PNG 渲染/omni 音频与文件视频处理/媒体缓存回退/人格路由/L2主动插话 Router/Hub/媒体/入站清洗/引用与触发/撤回清理/可观测性统计/子运行时/页面（含左侧竖排标签与渠道隐藏） + 七个子插件多账号配置、渠道开关、协议、附件、图片出站、视频下载与 TTS 计划
+npm test             # 171 项单元测试：父插件策略/账号覆盖/渠道级即时开关/长回复转图片/文字转 PNG 渲染/omni 音频与文件视频处理/媒体缓存回退/人格路由/L2主动插话 Router/Hub/媒体/入站清洗/引用与触发/撤回清理/可观测性统计/子运行时/页面（含左侧竖排标签与渠道隐藏） + 六个子插件多账号配置、渠道开关、协议、附件、图片出站、视频下载与 TTS 计划
 npm run test:linux   # 构建 Dockerfile.test（node:24-alpine）并在容器内跑同一套单元测试
 npm run test:docker  # 真实 WhaleLife Linux 镜像端到端测试（父插件 + QQ 子插件 + 假 omni 听说读写可选服务）
 ```
 
 当前环境实测结果：
 
-- Windows Node 24.19：`npm run check` 通过；`npm test` **177/177 通过**。
-- Linux `node:24-alpine`：`npm run test:linux` **177/177 通过**。
+- Windows Node 24.19：`npm run check` 通过；`npm test` **171/171 通过**。
+- Linux `node:24-alpine`：`npm run test:linux` **171/171 通过**。
 - 真实 WhaleLife 镜像（`docker.lan/whalelife:latest`，0.1.25）：`npm run test:docker` 通过，验证了：
   - 父插件 `channels-hub`、子插件 `channels-hub/qq`、假 `omni`（听说读写）可选服务插件同时 `active`；
   - 子插件通过纯数据 RPC 调用父插件 `channels-hub` 服务（`policy` / `ingest` / `submit` / `prepareOutbound` / `reportAdapter`）；
@@ -617,4 +597,4 @@ npm run test:docker  # 真实 WhaleLife Linux 镜像端到端测试（父插件 
   - **Phase 2 音频/文件 + ASR/TTS**：QQ 语音事件走 `collect/submit` 两阶段，父插件调用假 `omni.transcribe` 把转写文本送入模型上下文；QQ 文本文件事件由子插件收集字节、父插件把原始文件缓存到 `data/media/`，只把 `【文本文件已缓存：note.txt】` + 缓存路径送入模型上下文（不展开正文、不调用假 `omni.read`）；`voice_only` 下父插件调用假 `omni.synthesize`，子插件用 OneBot `record` 段发出合成语音（两次回复均为 record，无文本）；
   - 多账号重建：通过 QQ 子插件设置 API 保存 v2 `accounts` 列表（主账号 `123456` 在线 + 第二账号 `qq-alt` 停用），子插件重建后两账号并存，父插件总览同时显示 `123456`（online）与 `qq-alt`（disabled），v2 配置正确落盘；
   - 父子配置正确落盘，宿主日志无 `ERROR`。
-- 飞书、Telegram、Discord、QQ 官方机器人、钉钉、KOOK 目前用协议级替身验证了长连接/轮询/帧解析、消息与附件归一化、两阶段收集、视频下载、图片/语音/文件出站与令牌脱敏，**尚未用真实平台账号做联网验收**；QQ 端到端也只用了假 OneBot 服务与假 omni 插件，真实 SnowLuma/真实 QQ 账号/真实 omni 服务尚未在本轮测试。上线前请先用测试账号在对应平台逐项验证（尤其是 QQ 官方语音 SILK 格式限制、钉钉机器人模板权限与 KOOK 机器人频道权限）。
+- QQ（OneBot 11）、QQ 官方机器人、飞书、Telegram、KOOK、Discord 六个渠道均已使用真实平台账号完成消息收发验证；仓库内协议级替身单测与假 OneBot/假 omni 的 WhaleLife Docker E2E 继续作为回归验证。

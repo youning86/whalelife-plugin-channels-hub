@@ -9,14 +9,12 @@ import { registerFeishuPage } from "../sub/feishu/src/page.ts";
 import { registerTelegramPage } from "../sub/telegram/src/page.ts";
 import { registerDiscordPage } from "../sub/discord/src/page.ts";
 import { registerQQOfficialPage } from "../sub/qqofficial/src/page.ts";
-import { registerDingTalkPage } from "../sub/dingtalk/src/page.ts";
 import { registerKookPage } from "../sub/kook/src/page.ts";
 import { callHandler, fakeContext, fakeHub } from "./helpers.ts";
 
 const PAGES = [
   { channel: "qq", title: "QQ（OneBot 11）", register: registerQQPage },
   { channel: "qqofficial", title: "QQ 官方机器人", register: registerQQOfficialPage },
-  { channel: "dingtalk", title: "钉钉", register: registerDingTalkPage },
   { channel: "kook", title: "KOOK", register: registerKookPage },
   { channel: "feishu", title: "飞书", register: registerFeishuPage },
   { channel: "telegram", title: "Telegram", register: registerTelegramPage },
@@ -31,7 +29,7 @@ const stubOptions = (env: any) => ({
   test: async (_id: string) => ({ ok: true, detail: "" }),
 });
 
-test("七个渠道子插件页标题下都有渠道级启用复选框，勾选后即时调用父插件启停 API 并持久化", async () => {
+test("六个渠道子插件页标题下都有渠道级启用复选框，勾选后即时调用父插件启停 API 并持久化", async () => {
   for (const item of PAGES) {
     const env = fakeContext();
     const hub = fakeHub();

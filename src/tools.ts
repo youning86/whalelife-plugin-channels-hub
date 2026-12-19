@@ -205,7 +205,7 @@ export function registerTools(ctx: BaseContext, hub: Hub, options: ToolOptions =
   });
   ctx.tools.register({
     name: "channels_hub_send_image",
-    description: "把图片随本条渠道回复发送到当前会话（QQ/QQ 官方机器人/钉钉/KOOK/飞书/Telegram/Discord）。支持本地路径（绝对路径，或相对 omni 工作区的路径）或 http/https 图片 URL；仅接受 PNG/JPEG/WebP，单张 ≤4 MiB、单条回复最多 16 张且合计 ≤16 MiB。一次只传一张，可多次调用累积；图片在本条回复前发送，最终回复文本作为配文继续发送；发送后即消费，10 分钟未发送自动失效。",
+    description: "把图片随本条渠道回复发送到当前会话（QQ/QQ 官方机器人/KOOK/飞书/Telegram/Discord）。支持本地路径（绝对路径，或相对 omni 工作区的路径）或 http/https 图片 URL；仅接受 PNG/JPEG/WebP，单张 ≤4 MiB、单条回复最多 16 张且合计 ≤16 MiB。一次只传一张，可多次调用累积；图片在本条回复前发送，最终回复文本作为配文继续发送；发送后即消费，10 分钟未发送自动失效。",
     schema: {
       type: "object",
       properties: {
