@@ -181,6 +181,49 @@ test("L2 Router 默认禁用：未 @ 群消息维持 observe，不调用模型�
   assert.equal(status.recent[0].reason, "not_mentioned");
 });
 
+test("黑名单用户消息直接丢弃：不管是否 @、单聊/群聊/带媒体/主动插话都不放行，不记入群历史，管理员命中黑名单也丢弃", async () => {
+  const hub = new Hub({
+    settings: settingsWith({
+      denyUsers: ["bad", "bad-admin"],
+      admins: ["bad-admin"],
+      activeInterjectEnabled: true,
+      activeInterjectChance: 100,
+      activeInterjectMinMessages: 0,
+      activeInterjectCooldownSec: 0,
+      activeInterjectUserCooldownSec: 0,
+    }),
+    now: () => NOW,
+    random: () => 0,
+  });
+  const dropOf = (result: any) => { assert.equal(result.action, "drop"); return result.reason; };
+  // 群聊 @ 机器人：直接丢弃
+  assert.equal(dropOf(await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "bad", messageId: "b1", text: "黑名单@消息", mentioned: true, atMentioned: true }))), "user_denied");
+  // 群聊未 @ 机器人：即使主动插话 Router 全开，也直接丢弃（不是 observe、不记历史、不触发插话）
+  assert.equal(dropOf(await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "bad", messageId: "b2", text: "黑名单闲聊", mentioned: false, atMentioned: false }))), "user_denied");
+  // 单聊与带媒体消息：同样直接丢弃，不签发 collect 票据
+  assert.equal(dropOf(await hub.ingest(event({ kind: "direct", conversationId: "bad", senderId: "bad", messageId: "b3", text: "私聊" }))), "user_denied");
+  assert.equal(dropOf(await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "bad", messageId: "b4", text: "带图", mentioned: true, atMentioned: true, hasMedia: true }))), "user_denied");
+  // 黑名单优先于管理员：管理员命中黑名单也直接丢弃
+  assert.equal(dropOf(await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "bad-admin", messageId: "b5", text: "管理员黑名单", mentioned: true, atMentioned: true }))), "user_denied");
+  let status = await hub.status();
+  assert.equal(status.stats.dispatched, 0);
+  assert.equal(status.stats.byReason.user_denied, 5);
+  assert.equal(status.stats.router.candidates, 0, "黑名单消息不进入主动插话 Router 评估");
+  assert.equal(status.stats.router.triggered, 0);
+  assert.equal(status.stats.media.submitted, 0, "黑名单消息不进入媒体 collect/submit 流程");
+  // 黑名单消息没有进入群历史：下一条正常 @ 消息的上下文里不应出现黑名单消息
+  const good = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "good", messageId: "g1", text: "正常@消息", mentioned: true, atMentioned: true }));
+  assert.equal(good.action, "dispatch");
+  if (good.action === "dispatch") {
+    assert.equal(good.message.text.includes("黑名单@消息"), false);
+    assert.equal(good.message.text.includes("黑名单闲聊"), false);
+    assert.equal(good.historyApplied, false, "群历史为空，没有混入黑名单用户的未 @ 消息");
+  }
+  // 下一条来自正常用户的未 @ 消息才应进入 Router 并被观察
+  const normal = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "good", messageId: "g2", text: "正常群聊", mentioned: false, atMentioned: false }));
+  assert.equal(normal.action, "dispatch", "主动插话 Router 对正常用户仍然生效");
+});
+
 test("L2 Router 主动插话：按最少消息/同群冷却/用户冷却/概率触发，派发带群历史并记录 active_interject", async () => {
   let clock = NOW;
   const hub = new Hub({

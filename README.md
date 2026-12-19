@@ -5,7 +5,7 @@
 - **多账号**：每个子插件配置使用 `accounts` 列表（`id` + 独立凭据），每个账号各自一条平台连接/客户端，并以相同的 `hub-<渠道>` 渠道 ID + 不同宿主 `account` 注册；父插件按 `(channel, account)` 统一路由策略、人格、限频与统计。旧的单账号扁平配置会自动迁移为一个账号，无需手工重配。
 - **多人格路由**：每个渠道有默认人格路由，可被单个账号覆盖。`persona: "active"` 跟随宿主当前 Web 人格（`personaMode: "active"`）；也可以固定为宿主中存在的人格 ID（注册为 `adapter.persona`）。父插件设置页从 `ctx.personas.list()` 读取候选并校验；策略变更时子插件重注册适配器即时切换。
 - **父插件 `channels-hub`** 负责平台无关的全部公共处理：
-  - 去重、单聊/群聊开关、白名单/黑名单、管理员例外、群聊 @/回复/称呼触发、群聊历史回溯、关键词/前缀过滤、限频、正文截断、peer 生成、权限档位、账号级策略覆盖、人格路由；L2 Router 默认关闭的**主动插话**（用户启用后配置概率、消息间隔、同群/同发送者冷却）；
+  - 去重、单聊/群聊开关、白名单/黑名单（黑名单优先级最高：命中用户/群聊不管是否 @、是否管理员都直接丢弃，不进历史、不触发主动插话、不下载附件、不调用模型）、管理员白名单/限频例外、群聊 @/回复/称呼触发、群聊历史回溯、关键词/前缀过滤、限频、正文截断、peer 生成、权限档位、账号级策略覆盖、人格路由；L2 Router 默认关闭的**主动插话**（用户启用后配置概率、消息间隔、同群/同发送者冷却）；
   - **统一入站文本清洗**（`shared/text.ts`）：剔除 XML/JSON 卡片载荷、原始 CQ 码、撤回/系统提示与表情码，保留 `[语音]`/`[视频]`/`[文件：…]` 等语义占位；
   - **统一引用上下文**：子插件识别回复/引用 Bot 或开头称呼 Bot 名称并归一为 `mentioned: true`，把可选的 `quote`/`replyTo` 交给父插件；父插件清洗引用正文并以 `[引用内容（背景资料）：…]` 前缀注入上下文；
   - **可观测性**：按原因统计丢弃（`not_mentioned`、黑白名单、关键词、限频、过期、撤回等），并单独累计媒体/ASR 失败、TTS 成功/失败/无服务、适配器重连次数；
@@ -64,7 +64,7 @@
 父插件 channels-hub 服务 ingest()
   ├─ 校验事件字段（含可选 quote/replyTo 引用摘要）
   ├─ 去重（渠道+账号+messageId，30 分钟 / 最多 5000 条）
-  ├─ decide()：启停、单聊/群聊、黑白名单、管理员例外、前缀、关键词、群 @/回复/称呼判定；
+  ├─ decide()：启停、单聊/群聊、黑名单优先丢弃（不管是否 @、是否管理员）、白名单与管理员例外、前缀、关键词、群 @/回复/称呼判定；
   │            并统一清洗入站噪音（XML/卡片/CQ 码/撤回提示/系统提示/表情码）
   ├─ 群聊未 @：只写入群历史环，返回 drop(not_mentioned, observed:true)
   ├─ 限频（按渠道+发送者滑动窗口，管理员豁免）
@@ -230,8 +230,8 @@ whalelife-plugin-channels-hub/
 | `longReplyToImageThreshold` | `300` | 长回复转图片的字数阈值（50–5000）；按 Unicode 字符数计算（emoji 记 1 个字） |
 | `longReplyToImageKeepText` | `false` | 转图片时是否同时发送文字版：`false` 只发图片；`true` 图片与原文文字都发 |
 | `allowUsers` / `allowGroups` | `[]` | 白名单，空表示不限制；单聊/群聊都检查用户白名单，群聊额外检查群/频道 ID（兼容 `whitelist.users` / `whitelist.groups`） |
-| `denyUsers` / `denyGroups` | `[]` | 黑名单，非管理员命中即丢弃，不进历史、不进模型（兼容 `blacklist.users` / `blacklist.groups`） |
-| `admins` | `[]` | 管理员用户 ID：无视白名单、黑名单与限频；不单独改变权限档位 |
+| `denyUsers` / `denyGroups` | `[]` | 黑名单，优先级最高：命中的用户/群聊直接丢弃，不管是否 @ 机器人、是否为管理员，都不进历史、不触发主动插话 Router、不下载附件、不进模型（兼容 `blacklist.users` / `blacklist.groups`） |
+| `admins` | `[]` | 管理员用户 ID：无视白名单与限频；不单独改变权限档位。**黑名单优先于管理员**，命中黑名单仍直接丢弃 |
 | `blockedKeywords` | `[]` | 屏蔽关键词（忽略大小写），命中后整条丢弃且不写入历史 |
 | `ignoredPrefixes` | `[]` | 忽略前缀（如 `#`、`!`），正文以它开头时直接忽略且不写入历史 |
 | `historyCount` | `5` | 群聊被 @ 时向上回溯多少条历史（文字与音频/文件/视频处理后的摘要都算，0 表示不带，最大 50） |
@@ -408,7 +408,7 @@ whalelife-plugin-channels-hub/
 2. 去重（同渠道 + 同账号 + 同 `messageId`；collect 阶段即登记，重复入站直接 `duplicate`）
 3. `fromSelf` → 丢弃
 4. `enabled` → `direct` / `group` 开关
-5. 非管理员：`denyUsers` → `denyGroups`（仅群聊）→ `allowUsers` → `allowGroups`（仅群聊）
+5. 黑名单（最高优先级，不管是否 @、是否管理员）：`denyUsers` → `denyGroups`（仅群聊）直接 `drop`，不进历史、不进入主动插话 Router、不签发 collect 票据；随后非管理员再检查 `allowUsers` → `allowGroups`（仅群聊）
 6. 正文统一去噪修剪；`ignoredPrefixes` → `blockedKeywords`
 7. 群聊 `groupRequireMention` 且未 @（含回复/称呼 Bot）：如果正文非空则记入群历史，返回 `not_mentioned`（不签发 collect，不下载附件）
 8. 纯文本空消息 → `empty`
@@ -579,15 +579,15 @@ whalelife-plugin-channels-hub/
 
 ```bash
 npm run check        # tsc --noEmit（需要本地 devDependencies：@types/node、typescript）
-npm test             # 169 项单元测试：父插件策略/账号覆盖/渠道级即时开关/长回复转图片/文字转 PNG 渲染/omni 音频与文件视频处理/媒体缓存回退/人格路由/L2主动插话 Router/Hub/媒体/入站清洗/引用与触发/撤回清理/可观测性统计/子运行时/页面（含左侧竖排标签与渠道隐藏） + 七个子插件多账号配置、渠道开关、协议、附件、图片出站、视频下载与 TTS 计划
+npm test             # 171 项单元测试：父插件策略/账号覆盖/渠道级即时开关/长回复转图片/文字转 PNG 渲染/omni 音频与文件视频处理/媒体缓存回退/人格路由/L2主动插话 Router/Hub/媒体/入站清洗/引用与触发/撤回清理/可观测性统计/子运行时/页面（含左侧竖排标签与渠道隐藏） + 七个子插件多账号配置、渠道开关、协议、附件、图片出站、视频下载与 TTS 计划
 npm run test:linux   # 构建 Dockerfile.test（node:24-alpine）并在容器内跑同一套单元测试
 npm run test:docker  # 真实 WhaleLife Linux 镜像端到端测试（父插件 + QQ 子插件 + 假 omni 听说读写可选服务）
 ```
 
 当前环境实测结果：
 
-- Windows Node 24.19：`npm run check` 通过；`npm test` **169/169 通过**。
-- Linux `node:24-alpine`：`npm run test:linux` **169/169 通过**。
+- Windows Node 24.19：`npm run check` 通过；`npm test` **171/171 通过**。
+- Linux `node:24-alpine`：`npm run test:linux` **171/171 通过**。
 - 真实 WhaleLife 镜像（`docker.lan/whalelife:latest`，0.1.25）：`npm run test:docker` 通过，验证了：
   - 父插件 `channels-hub`、子插件 `channels-hub/qq`、假 `omni`（听说读写）可选服务插件同时 `active`；
   - 子插件通过纯数据 RPC 调用父插件 `channels-hub` 服务（`policy` / `ingest` / `submit` / `prepareOutbound` / `reportAdapter`）；

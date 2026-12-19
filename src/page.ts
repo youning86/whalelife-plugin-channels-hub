@@ -122,9 +122,9 @@ const STYLE = [
 const TEXT_LISTS: Array<{ key: keyof ChannelPolicy; label: string; hint: string; placeholder: string }> = [
   { key: "allowUsers", label: "用户白名单", hint: "每行一个平台用户 ID；留空表示不限制。管理员无视白名单。", placeholder: "例如 QQ 号 / Telegram 用户 ID / Discord 用户 ID / 飞书 open_id" },
   { key: "allowGroups", label: "群 / 频道白名单", hint: "每行一个群、频道或会话 ID；留空表示不限制。单聊不使用此名单。", placeholder: "例如 QQ 群号 / Telegram 群 chat id / Discord 频道 ID / 飞书 chat_id" },
-  { key: "denyUsers", label: "用户黑名单", hint: "每行一个平台用户 ID；非管理员命中即丢弃且不进历史。", placeholder: "每行一个用户 ID" },
-  { key: "denyGroups", label: "群 / 频道黑名单", hint: "每行一个群或频道 ID；非管理员命中即丢弃且不进历史。", placeholder: "每行一个群 / 频道 ID" },
-  { key: "admins", label: "管理员", hint: "每行一个平台用户 ID；无视白名单、黑名单与限频，权限档位仍由上方「权限」统一决定。", placeholder: "每行一个管理员用户 ID" },
+  { key: "denyUsers", label: "用户黑名单", hint: "每行一个平台用户 ID；命中即直接丢弃，不管有没有 @ 机器人、是否为管理员，都不进历史、不下载附件、不调用模型。", placeholder: "每行一个用户 ID" },
+  { key: "denyGroups", label: "群 / 频道黑名单", hint: "每行一个群或频道 ID；命中即直接丢弃，不管有没有 @ 机器人、是否为管理员，都不进历史、不下载附件、不调用模型。", placeholder: "每行一个群 / 频道 ID" },
+  { key: "admins", label: "管理员", hint: "每行一个平台用户 ID；无视白名单与限频，权限档位仍由上方「权限」统一决定。注意：黑名单优先于管理员，命中黑名单仍会直接丢弃。", placeholder: "每行一个管理员用户 ID" },
   { key: "blockedKeywords", label: "屏蔽关键词", hint: "每行一个关键词，忽略大小写；命中后整条消息丢弃，不进历史、不进模型。", placeholder: "每行一个关键词" },
   { key: "ignoredPrefixes", label: "忽略前缀", hint: "每行一个前缀；正文以它开头时直接忽略（例如 # 或 !）。", placeholder: "每行一个前缀" },
 ];

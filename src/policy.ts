@@ -136,10 +136,13 @@ export function decide(event: NormalizedEvent, policy: ChannelPolicy): Decision 
   if (event.kind === "direct" && !policy.direct) return { action: "drop", reason: "direct_disabled" };
   if (event.kind === "group" && !policy.group) return { action: "drop", reason: "group_disabled" };
 
+  // 黑名单优先级最高：命中的用户/群聊直接丢弃，不管是否 @ 机器人、是否为管理员；
+  // 不会进入群历史、不会触发主动插话 Router、不会下载附件或调用模型。
+  if (policy.denyUsers.includes(event.senderId)) return { action: "drop", reason: "user_denied" };
+  if (event.kind === "group" && policy.denyGroups.includes(event.conversationId)) return { action: "drop", reason: "group_denied" };
+
   const isAdmin = policy.admins.includes(event.senderId);
   if (!isAdmin) {
-    if (policy.denyUsers.includes(event.senderId)) return { action: "drop", reason: "user_denied" };
-    if (event.kind === "group" && policy.denyGroups.includes(event.conversationId)) return { action: "drop", reason: "group_denied" };
     if (policy.allowUsers.length && !policy.allowUsers.includes(event.senderId)) return { action: "drop", reason: "user_not_allowed" };
     if (event.kind === "group" && policy.allowGroups.length && !policy.allowGroups.includes(event.conversationId)) {
       return { action: "drop", reason: "group_not_allowed" };

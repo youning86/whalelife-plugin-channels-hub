@@ -97,10 +97,29 @@ test("decide 的白名单/黑名单与管理员例外", () => {
   assert.equal((decide(base, restricted) as any).action, "dispatch");
   assert.equal((decide(base, { ...restricted, denyUsers: ["u1"] }) as any).reason, "user_denied");
   assert.equal((decide(base, { ...restricted, denyGroups: ["g1"] }) as any).reason, "group_denied");
-  // 管理员无视允许列表与黑名单
-  assert.equal((decide(base, { ...restricted, allowUsers: ["u2"], allowGroups: ["g2"], denyUsers: ["u1"], denyGroups: ["g1"], admins: ["u1"] }) as any).action, "dispatch");
+  // 管理员无视允许列表，但黑名单优先级最高：命中黑名单的管理员同样直接丢弃
+  assert.equal((decide(base, { ...restricted, allowUsers: ["u2"], allowGroups: ["g2"], admins: ["u1"] }) as any).action, "dispatch");
+  assert.equal((decide(base, { ...restricted, admins: ["u1"], denyUsers: ["u1"] }) as any).reason, "user_denied");
+  assert.equal((decide(base, { ...restricted, admins: ["u1"], denyGroups: ["g1"] }) as any).reason, "group_denied");
   // 单聊不检查群名单
   assert.equal((decide(event({ senderId: "u1" }), { ...restricted, allowUsers: ["u1"], denyGroups: ["g1"] }) as any).action, "dispatch");
+});
+
+test("decide 黑名单优先于 @ 触发：命中用户黑名单时无论是否 @ 都直接丢弃", () => {
+  const policy = { ...clonePolicy(DEFAULT_POLICY), denyUsers: ["bad"], denyGroups: ["bad-group"] };
+  // 群聊 @ 机器人 → 仍按 user_denied 丢弃，不进入 dispatch
+  const atEvent = event({ kind: "group", conversationId: "g1", senderId: "bad", mentioned: true, atMentioned: true });
+  assert.deepEqual(decide(atEvent, policy), { action: "drop", reason: "user_denied" });
+  // 群聊未 @（即使开启主动插话/全量消息）→ 也是 drop 而不是 observe/dispatch
+  const quiet = event({ kind: "group", conversationId: "g1", senderId: "bad", mentioned: false, atMentioned: false });
+  assert.deepEqual(decide(quiet, policy), { action: "drop", reason: "user_denied" });
+  const noRequireMention = { ...policy, groupRequireMention: false };
+  assert.deepEqual(decide({ ...quiet, text: "随便聊" }, noRequireMention), { action: "drop", reason: "user_denied" });
+  // 单聊黑名单同样直接丢弃
+  assert.deepEqual(decide(event({ kind: "direct", senderId: "bad", mentioned: false }), policy), { action: "drop", reason: "user_denied" });
+  // 群黑名单：管理员在该群 @ 也直接丢弃
+  const adminAt = event({ kind: "group", conversationId: "bad-group", senderId: "admin", mentioned: true, atMentioned: true });
+  assert.deepEqual(decide(adminAt, { ...policy, admins: ["admin"] }), { action: "drop", reason: "group_denied" });
 });
 
 test("decide 的前缀、屏蔽关键词、群聊未 @ 观察与 peer 生成", () => {
