@@ -94,7 +94,7 @@ export type BaseContext = {
   personas?: { list(): Promise<Array<{ id: string; name?: string }>> };
   /** 读取其他插件提供的服务；strict=false 时缺失返回 undefined。 */
   get<T = any>(name: string, strict?: boolean): T | undefined;
-  /** 可选服务订阅（旧宿主可能没有）：用于 zonos / voice 等 ASR、TTS 提供者。 */
+  /** 可选服务订阅（旧宿主可能没有）：用于 omni（听说读写）等 ASR、TTS、文件视频读取提供者。 */
   optional?<T = any>(name: string, listener: (binding: OptionalService<T> | undefined) => unknown): () => void;
   on(event: string, handler: (payload: any) => unknown | Promise<unknown>): () => void;
   emit(event: string, payload: unknown): void;

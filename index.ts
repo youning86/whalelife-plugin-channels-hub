@@ -8,8 +8,8 @@
  * 参考 AstrBot 的渠道运行模式：平台适配与统一的消息处理流水线分开。
  * 子插件只做平台协议收发与原始消息/附件归一化；父插件统一处理：
  *   - 去重、白名单/黑名单、群聊 @ 触发、群历史回溯、关键词过滤、限频、权限档位；
- *   - 媒体：图片校验交给宿主多模态、音频交 ASR 转写（优先 omni「听说读写」插件的听，支持远程 ZONOS / OpenAI / DeepSeek + SILK 解码 + ffmpeg；退化为 zonos 插件）、文本类文件解码为外部资料、视频占位；
- *   - 出站：按渠道 TTS 策略优先调用 omni「说」合成语音（同样支持多风格远程 TTS），再退化到 zonos / voice 插件；子插件按平台能力发送。
+ *   - 媒体：图片校验交给宿主多模态、音频交 omni「听说读写」的「听」转写（支持远程多风格 + SILK 解码 + ffmpeg；不可用时缓存原文件路径）、文件和视频交 omni「读」处理（不可用时缓存原文件路径）；
+ *   - 出站：按渠道 TTS 策略调用 omni「说」合成语音；omni 未启用/不可用时回退为文本（omni 是 zonos/voice 的上位替代品，不再兼容旧语音插件）；子插件按平台能力发送。
  */
 import {
   CHANNEL_IDS,
@@ -25,19 +25,15 @@ import { MediaCache } from "./src/media-cache.ts";
 import { registerHubPage } from "./src/page.ts";
 import { registerTools } from "./src/tools.ts";
 
-type ZonosService = {
+type AudioProvider = {
   transcribe?: (input: { base64: string; mime?: string; filename?: string; language?: string }, options?: { signal?: AbortSignal }) => Promise<{ text?: string } | null>;
   synthesize?: (input: { text: string; voice?: string; language?: string }, options?: { signal?: AbortSignal }) => Promise<{ mime?: string; base64?: string } | null>;
-};
-
-type VoiceService = {
-  synthesize?: (input: { text: string; voice?: string }, options?: { signal?: AbortSignal }) => Promise<{ mime?: string; base64?: string } | null>;
 };
 
 type OmniReadResult = { text?: string; kind?: string; notes?: string[]; audioError?: string; truncated?: boolean } | null;
 
 /** 「听说读写」插件 via ctx.provide("omni") 暴露的音频/文件/视频处理能力（听=ASR，说=TTS，读=文件/视频/图片）。 */
-type OmniService = ZonosService & VoiceService & {
+type OmniService = AudioProvider & {
   read?: (input: { base64?: string; mime?: string; filename?: string; kind?: "video" }, options?: { signal?: AbortSignal }) => Promise<OmniReadResult>;
   featureEnabled?: (feature: string) => Promise<boolean>;
   getFeatures?: () => Promise<{ listen?: boolean; speak?: boolean; read?: boolean }>;
@@ -48,11 +44,9 @@ export async function apply(ctx: BaseContext, options: { mediaDir?: string } = {
   try { raw = await ctx.config.read(CONFIG_FILE); }
   catch (error: any) { ctx.logger.warn("读取消息渠道中心配置失败，使用默认策略", { error: String(error?.message ?? error) }); }
 
-  // 可选音频服务：优先「听说读写」omni（听=ASR、说=TTS，支持远程多风格 + SILK 解码 + ffmpeg），
-  // 再退化到 zonos（ASR + TTS）与 voice（TTS 兜底）。缺失或停用时不阻塞文本聊天。
+  // 可选音频服务：「听说读写」omni（听=ASR、说=TTS、读=文件/视频/图片）是唯一提供者，也是旧 zonos / voice 插件的上位替代品。
+  // omni 缺失或停用时：出站退化为纯文本，入站音频/文件/视频缓存原始文件路径；不阻塞文本聊天。
   let omni: OmniService | null = null;
-  let zonos: ZonosService | null = null;
-  let voice: VoiceService | null = null;
 
   const omniFeatureEnabled = async (service: OmniService, feature: "listen" | "speak" | "read"): Promise<boolean> => {
     try {
@@ -71,28 +65,16 @@ export async function apply(ctx: BaseContext, options: { mediaDir?: string } = {
       ...(input.mime ? { mime: input.mime } : {}),
       ...(input.filename ? { filename: input.filename } : {}),
     };
-    const errors: string[] = [];
     const currentOmni = omni;
-    if (currentOmni && typeof currentOmni.transcribe === "function" && await omniFeatureEnabled(currentOmni, "listen")) {
-      try {
-        const result = await currentOmni.transcribe(payload, { signal: ctx.signal });
-        if (result && typeof result.text === "string" && result.text.trim()) return result.text;
-        errors.push("omni ASR 未返回文本");
-      } catch (error: any) {
-        errors.push("omni: " + audioError(error));
-      }
+    if (!currentOmni || typeof currentOmni.transcribe !== "function") return null;
+    if (!(await omniFeatureEnabled(currentOmni, "listen"))) return null;
+    try {
+      const result = await currentOmni.transcribe(payload, { signal: ctx.signal });
+      if (result && typeof result.text === "string" && result.text.trim()) return result.text;
+      ctx.logger.warn("omni ASR 未返回文本，尝试缓存音频文件");
+    } catch (error: any) {
+      ctx.logger.warn("omni ASR 调用失败，尝试缓存音频文件", { error: audioError(error) });
     }
-    const provider = zonos;
-    if (provider && typeof provider.transcribe === "function") {
-      try {
-        const result = await provider.transcribe(payload, { signal: ctx.signal });
-        if (result && typeof result.text === "string" && result.text.trim()) return result.text;
-        errors.push("zonos ASR 未返回文本");
-      } catch (error: any) {
-        errors.push("zonos: " + audioError(error));
-      }
-    }
-    if (errors.length) ctx.logger.warn("ASR 服务调用失败，尝试缓存音频文件", { error: errors.join("；") });
     return null;
   };
 
@@ -124,56 +106,29 @@ export async function apply(ctx: BaseContext, options: { mediaDir?: string } = {
     const text = String(input?.text ?? "").trim();
     if (!text) return null;
     const errors: string[] = [];
-    let anyProvider = false;
     const accept = (result: { mime?: string; base64?: string } | null | undefined) => {
       if (!result || typeof result.base64 !== "string" || !result.base64) return null;
       return { mime: typeof result.mime === "string" && result.mime ? result.mime : "audio/wav", base64: result.base64 };
     };
     const currentOmni = omni;
-    if (currentOmni && typeof currentOmni.synthesize === "function" && await omniFeatureEnabled(currentOmni, "speak")) {
-      anyProvider = true;
-      try {
-        const result = await currentOmni.synthesize({ text }, { signal: ctx.signal });
-        const accepted = accept(result);
-        if (accepted) return accepted;
-        errors.push("omni TTS 未返回音频");
-      } catch (error: any) {
-        errors.push("omni: " + audioError(error));
-      }
+    if (!currentOmni || typeof currentOmni.synthesize !== "function" || !(await omniFeatureEnabled(currentOmni, "speak"))) return null;
+    try {
+      const result = await currentOmni.synthesize({ text }, { signal: ctx.signal });
+      const accepted = accept(result);
+      if (accepted) return accepted;
+      errors.push("omni TTS 未返回音频");
+    } catch (error: any) {
+      errors.push("omni: " + audioError(error));
     }
-    if (zonos && typeof zonos.synthesize === "function") {
-      anyProvider = true;
-      try {
-        const result = await zonos.synthesize({ text }, { signal: ctx.signal });
-        const accepted = accept(result);
-        if (accepted) return accepted;
-        errors.push("zonos TTS 未返回音频");
-      } catch (error: any) {
-        errors.push("zonos: " + audioError(error));
-      }
-    }
-    if (voice && typeof voice.synthesize === "function") {
-      anyProvider = true;
-      try {
-        const result = await voice.synthesize({ text }, { signal: ctx.signal });
-        const accepted = accept(result);
-        if (accepted) return accepted;
-        errors.push("voice TTS 未返回音频");
-      } catch (error: any) {
-        errors.push("voice: " + audioError(error));
-      }
-    }
-    if (!anyProvider) return null;
     throw new Error(errors.join("；") || "TTS 服务未返回音频");
   };
 
   const media: HubMediaServices = {};
   // 只有当前确实存在可用方法时才把对应能力挂到 media 上，让 Hub 能区分「没有服务」与「调用失败」。
   const syncProviders = () => {
-    media.transcribe = (omni && typeof omni.transcribe === "function") || (zonos && typeof zonos.transcribe === "function") ? transcribe : undefined;
+    media.transcribe = omni && typeof omni.transcribe === "function" ? transcribe : undefined;
     media.read = omni && typeof omni.read === "function" ? read : undefined;
-    media.synthesize = (omni && typeof omni.synthesize === "function") || (zonos && typeof zonos.synthesize === "function") ||
-      (voice && typeof voice.synthesize === "function") ? synthesize : undefined;
+    media.synthesize = omni && typeof omni.synthesize === "function" ? synthesize : undefined;
   };
   const watch = <T>(name: string, set: (service: T | null) => void) => {
     if (typeof ctx.optional !== "function") return;
@@ -187,8 +142,6 @@ export async function apply(ctx: BaseContext, options: { mediaDir?: string } = {
     }
   };
   watch<OmniService>("omni", (service) => { omni = service; });
-  watch<ZonosService>("zonos", (service) => { zonos = service; });
-  watch<VoiceService>("voice", (service) => { voice = service; });
   media.cache = async (input) => {
     const saved = await mediaCache.save({
       bytes: input.bytes,

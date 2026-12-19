@@ -529,13 +529,13 @@ export class Hub {
     const synthesize = this.#media?.synthesize;
     if (!synthesize) {
       this.#stats.tts.noService += 1;
-      return failedPlan({ text, ttsError: "未安装可用的 TTS 服务（omni / zonos / voice）" });
+      return failedPlan({ text, ttsError: "未安装可用的 TTS 服务（omni 听说读写）" });
     }
     try {
       const audio = await synthesize({ text });
       if (!audio) {
         this.#stats.tts.noService += 1;
-        return failedPlan({ text, ttsError: "未安装可用的 TTS 服务（omni / zonos / voice）" });
+        return failedPlan({ text, ttsError: "未安装可用的 TTS 服务（omni 听说读写）" });
       }
       if (typeof audio.base64 !== "string" || !audio.base64) {
         this.#stats.tts.failed += 1;

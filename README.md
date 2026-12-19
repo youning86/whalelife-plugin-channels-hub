@@ -11,11 +11,11 @@
   - **可观测性**：按原因统计丢弃（`not_mentioned`、黑白名单、关键词、限频、过期、撤回等），并单独累计媒体/ASR 失败、TTS 成功/失败/无服务、适配器重连次数；
   - **统一媒体处理（优先调用「听说读写」omni 插件）**：子插件只把文本、图片、音频、文件、视频等原始附件交上来；
     - 图片校验 PNG/JPEG/WebP 后交宿主多模态；无效/不支持的图片缓存为本地路径；
-    - **音频**优先交给 omni「听」（ASR，支持远程 ZONOS / OpenAI / DeepSeek + SILK 解码 + ffmpeg），失败/未装再退 zonos 插件；
+    - **音频**交给 omni「听」转写（由 omni 负责远程多风格 ASR、SILK 解码、ffmpeg 转码）；omni 缺失或调用失败时缓存音频文件并把路径与说明交给模型（不再兼容旧的 zonos 插件）；
     - **文件与视频**优先交给 omni「读」：`omni.read` 处理 PDF/文本/图片/视频抽帧与音轨转写；视频按 `maxVideoBytes` 下载；
     - **omni 未安装或调用失败时的统一回退**：把原始音频/文件/视频/无效图片落盘缓存到本插件 `data/media/`，在正文写入缓存绝对路径与说明，由模型告知用户或按权限用文件工具查看；
     - 文本类文件读取开关、最大附件数、票据有效期、视频上限均可配置；平台撤回/删除事件清理待提交票据与群历史；
-  - **出站 TTS**：父插件按渠道 `ttsMode` 调用 `zonos` / `voice` 语音插件合成语音，把「文本 + 语音」发送计划交给子插件；
+  - **出站 TTS**：父插件按渠道 `ttsMode` 调用 omni「说」合成语音（omni 未启用/不可用时自动回退文本）；`zonos` / `voice` 旧插件已被 omni 上位替代，不再接入；
   - **长回复转图片（防刷屏）**：出站前若回复字符数严格超过 `longReplyToImageThreshold` 且渠道开启 `longReplyToImage`，父插件用内置纯 Node 渲染器把回复排成白底长图 PNG（自动换行、Markdown 轻量降噪、超高自动分页），子插件按平台发送图片；可配置只发图片或同时发送文字版；渲染失败自动回退普通文本/TTS 流程；
   - 总览页与只读状态工具。
 - **子插件** 只做各自平台的协议收发与原始内容归一化：
@@ -29,7 +29,7 @@
 - 父插件 ID：`channels-hub`（显示名「消息渠道中心」）
 - 子插件完整 ID：`channels-hub/qq`、`channels-hub/feishu`、`channels-hub/telegram`、`channels-hub/discord`
 - 宿主 API：`1.x`（使用父/子插件、`ctx.on`/`ctx.emit`、`ctx.optional`、`ctx.personas.list()`、`personaMode: "active"` / `adapter.persona`）
-- 可选依赖服务：`omni`（听说读写：听/说/读，优先使用，远程多风格 ASR/TTS + 文件/PDF/视频读取）、`zonos`（ASR + TTS 旧插件兜底）、`voice`（TTS 兜底）；入站媒体在 omni 缺失或调用失败时缓存为本地路径并说明，不阻塞文本聊天
+- 可选依赖服务：`omni`（听说读写：听/说/读，唯一音频/文件/视频处理提供者，远程多风格 ASR/TTS + SILK/ffmpeg + 文件/PDF/视频读取；已上位替代旧 zonos / voice 插件）；omni 缺失或调用失败时入站缓存文件路径并说明、出站回退文本，不阻塞文本聊天
 - 许可：AGPL-3.0-only（附加条款见 `LICENSE-ADDITIONAL`）
 
 ## 与 AstrBot 的对应关系
@@ -41,7 +41,7 @@
 | 唤醒检查 / 白名单 / 限频 / 预处理 / 处理 / 回复流水线 | 父插件 `Hub.ingest()` 判定过滤、限频、去重；媒体消息走 `collect(ticket)` → 子插件物化附件 → `submit(ticket, attachments)`，由父插件统一做 ASR / 图片校验 / 文件解码 / 视频占位后生成最终正文与图片 |
 | 平台元数据、配置、插件管理台 | `plugin.yaml` 声明父子关系与 `console.groupChildren: true`，父插件页面统一管理策略与媒体/TTS 开关，子插件页面只管理连接凭据 |
 | 权限/命令等横切能力 | 父插件策略的 `admins`、`permission`、`ttsMode` 与事件广播 `plugin:channels-hub:policy-changed` |
-| 语音/媒体工具接入 | 父插件通过 `ctx.optional("omni")` 优先接入「听说读写」（听=ASR、说=TTS、读=文件/视频），并保留 `ctx.optional("zonos")` / `ctx.optional("voice")` 兜底；未处理媒体缓存于 `data/media/` |
+| 语音/媒体工具接入 | 父插件通过 `ctx.optional("omni")` 接入「听说读写」（听=ASR、说=TTS、读=文件/视频/图片），是唯一提供者；未处理媒体缓存于 `data/media/` |
 
 ## 消息与媒体流
 
@@ -71,8 +71,8 @@
 父插件 channels-hub 服务 submit(ticket, attachments)
   ├─ 图片：校验 PNG/JPEG/WebP（魔数）≤ 4 MiB、最多 16 张 → 交给宿主多模态；
   │        无效/不支持的图片 → 缓存原图到 data/media/，正文写入路径与说明
-  ├─ 音频：优先 omni.transcribe（听说读写「听」）→ 转写文字追加 "[语音] 文字"；
-  │        失败/未装再试 zonos；全部失败 → 缓存音频到 data/media/，正文写入路径与说明；
+  ├─ 音频：调用 omni.transcribe（听说读写「听」）→ 转写文字追加 "[语音] 文字"；
+  │        omni 缺失或调用失败 → 缓存音频到 data/media/，正文写入路径与说明；
   │        关闭转写/无字节/超限 → "[语音]" 占位
   ├─ 文件：优先 omni.read（听说读写「读」：PDF/文本/图片等）→ "【文件：名字 · 听说读写处理】…"；
   │        文本读取关闭/omni 缺失/调用失败 → 缓存原文件到 data/media/，正文写入路径与说明；
@@ -104,11 +104,10 @@ WhaleLife 主干：人格、记忆、会话、模型、工具、回复
   │     渲染失败 → 记录 imageError，继续走下方普通文本/TTS 流程
   ├─ 该渠道 ttsMode = off → 返回 { text }
   ├─ voice_only / voice_and_text：
-  │     优先「听说读写」omni.synthesize（听/说/读多风格远程 TTS），
-  │     其次 zonos.synthesize，最后 voice.synthesize，合成 { mime, base64 }
-  │     voice_only → { text: "", voice }；合成失败 → 回退 { text }
+  │     调用「听说读写」omni.synthesize（说，多风格远程 TTS），合成 { mime, base64 }
+  │     voice_only → { text: "", voice }；合成失败/未启用 → 回退 { text, ttsError }
   │     voice_and_text → { text, voice }
-  └─ 未安装任何 TTS → 返回 { text, ttsError }
+  └─ 未安装 omni TTS → 返回 { text, ttsError }
   │  HubOutboundPlan
   ▼
 子插件按返回计划发送（顺序：语音 → 图片 → 文字；首条承载 replyTo 引用）：
@@ -124,8 +123,8 @@ WhaleLife 主干：人格、记忆、会话、模型、工具、回复
 
 ```text
 whalelife-plugin-channels-hub/
-├─ plugin.yaml                 父插件清单（sub: [...]，optionalDepends: [omni, zonos, voice]）
-├─ index.ts                    父插件入口：配置、可选 omni/zonos/voice 绑定、媒体缓存、Hub、页面、工具、服务
+├─ plugin.yaml                 父插件清单（sub: [...]，optionalDepends: [omni]）
+├─ index.ts                    父插件入口：配置、可选 omni 绑定、媒体缓存、Hub、页面、工具、服务
 ├─ shared/                     父子共享契约/工具
 │  ├─ contract.ts              pure-data 类型、附件/collect/submit/outbound 契约
 │  ├─ context.ts               宿主公开契约的结构化类型（含 ctx.optional）
@@ -168,10 +167,10 @@ whalelife-plugin-channels-hub/
    - 每个渠道子插件页标题下还有「启用此渠道」复选框：切换后无需点保存按钮，立即调用父插件 `setChannelEnabled` 持久化并广播策略变更；渠道默认 `enabled=false` 时整个渠道（含账号级覆盖）立即停止入站放行，且父插件左侧竖向标签栏隐藏该渠道；重新启用后恢复显示（账号级覆盖的原有 enabled 值保留）。
    - 下方总览显示各子插件上报的账号、连接状态与最近入站记录。
 4. 点对应子插件标签页，用「添加账号」逐个创建账号卡片（账号 ID + 该账号的凭据）并保存；每个已启用账号会建立独立连接，并按父插件当前账号策略注册宿主渠道适配器。旧版单账号配置会自动迁移显示为一个账号。
-5. 推荐安装并启用 `omni`「听说读写」插件（在它的设置页配置「听」ASR 与「说」TTS，并开启「读」）；消息渠道中心会自动优先调用它处理音频、文件和视频。没有 omni 时，出站 TTS 仍可退化到 `zonos` / `voice` 插件；入站未处理媒体会缓存到本插件 `data/media/` 并把路径交给模型。
+5. 安装并启用 `omni`「听说读写」插件（在它的设置页配置「听」ASR、「说」TTS 并开启「读」）；消息渠道中心会自动调用它处理音频、文件和视频，以及出站语音。omni 是旧 `zonos` / `voice` 插件的上位替代品，本插件不再接入它们：没有 omni 或调用失败时，出站 TTS 回退纯文本，入站未处理图片/音频/文件/视频缓存到本插件 `data/media/` 并把路径与说明交给模型。
 6. 在宿主「模型 / 人格」中确认人格可用；父插件设置页为每个渠道/账号选择消息人格路由（`active` 跟随当前 Web 人格，或固定到某个人格 ID），保存后子插件即时重注册适配器。
 
-> 父插件依赖 `web`、`tools`，可选依赖 `omni`、`zonos`、`voice`；子插件依赖 `web`、`channels`、`channels-hub`。父插件在 `apply` 中 `ctx.provide("channels-hub", ...)`，子插件加载时才能取到。
+> 父插件依赖 `web`、`tools`，可选依赖 `omni`；子插件依赖 `web`、`channels`、`channels-hub`。父插件在 `apply` 中 `ctx.provide("channels-hub", ...)`，子插件加载时才能取到。
 
 ## 配置文件位置
 
@@ -312,7 +311,7 @@ whalelife-plugin-channels-hub/
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `transcribeAudio` | `true` | 收到音频附件时优先调用「听说读写」omni 的「听」（失败/未装再退 zonos）转写；关闭、无字节或超限时保留 `[语音]` 占位；开启但 omni 缺失/失败时缓存音频路径并说明 |
+| `transcribeAudio` | `true` | 收到音频附件时调用「听说读写」omni 的「听」转写；关闭、无字节或超限时保留 `[语音]` 占位；开启但 omni 缺失/失败时缓存音频路径并说明 |
 | `readTextFiles` | `true` | 收到文本类文件时是否交给「听说读写」omni 的「读」；关闭时直接缓存原文件并返回路径说明 |
 | `maxFileBytes` | `1048576` | 子插件下载文件的最大字节数（1 KiB–4 MiB）；更大文件只传元数据，父插件生成 `[文件：名字]` 占位 |
 | `textFileMaxChars` | `8000` | 旧版本地文本解码上限（保留配置兼容） |
@@ -345,7 +344,7 @@ whalelife-plugin-channels-hub/
 父插件媒体处理细节（`src/media.ts` + `src/media-cache.ts`）：
 
 - **图片**：只接受 PNG/JPEG/WebP（按魔数嗅探），单张 ≤ 4 MiB，单轮最多 16 张；图片作为多模态输入交给宿主。没有可用图片且正文为空时按空消息丢弃；无效/不支持的图片在有缓存能力时落盘并在正文给出缓存路径与说明。
-- **音频**：优先调用 omni 的「听」（`omni.transcribe({ base64, mime?, filename? })`，由 omni 负责多风格远程 ASR、SILK 解码、ffmpeg 转码），转写结果追加为 `[语音] 文字`；omni 失败/未装再退 `zonos`；全部失败或没有 ASR 时把原始音频缓存到 `data/media/`，正文写入：
+- **音频**：调用 omni 的「听」（`omni.transcribe({ base64, mime?, filename? })`，由 omni 负责远程 ASR、SILK 解码、ffmpeg 转码），转写结果追加为 `[语音] 文字`；omni 失败/未装时把原始音频缓存到 `data/media/`，正文写入：
   ```text
   【未处理音频已缓存：voice.ogg】
   类型：音频（audio/ogg，12345 字节）
@@ -381,7 +380,7 @@ whalelife-plugin-channels-hub/
 - `permission` 初始取 `policy.enabled ? policy.permission : "off"`；人格按 `policy.persona` 注册为 `personaMode: "active"` 或固定 `persona`。父插件保存策略后广播 `plugin:channels-hub:policy-changed`；子插件重新读取该账号的 `policy(channel, account)`，权限或人格路由变化时释放旧句柄并重注册适配器。
 - **M0 宿主无审批流**：`permission: "ask"` 时，`danger: "ask"` 的工具会报“需要审批；M0 暂不支持审批”。需要工具调用的渠道请按需选 `full`，或选 `off` 只读；`full` + 空白名单意味着任何能私聊或拉群的人都能触发工具，请配合白名单/黑名单使用。
 - 宿主缺少 `ctx.channels.supportsActivePersona` 时子插件不会注册适配器，并在状态页记录错误。
-- 宿主缺少 `ctx.optional` 时父插件的 omni / zonos / voice 绑定不会生效：出站退化为纯文本，入站音频/文件/视频在缓存可用时返回缓存路径与说明，不影响其他功能。
+- 宿主缺少 `ctx.optional` 时父插件的 omni 绑定不会生效：出站退化为纯文本，入站音频/文件/视频在缓存可用时返回缓存路径与说明，不影响其他功能。
 
 ## peer 约定
 
@@ -441,7 +440,7 @@ whalelife-plugin-channels-hub/
 - 入站：`getUpdates` 长轮询（`allowed_updates: ["message"]`），按 `update_id` 递增 offset；只处理 `message`（不处理 `edited_message` / `channel_post`）；忽略 `from.is_bot` 与自己。
   - 文本、caption；@ 识别：`mention` 实体对应 `@botUsername`、`text_mention` 实体 user.id 为机器人、正文手打 `@botUsername`；
   - 群聊回复 `reply_to_message` 且 `from` 是 Bot 本身 → `mentioned: true`，同时透传 `replyTo`/`quote`；开头称呼 Bot `first_name`/`username` 也算触发；
-  - 媒体归一：`photo`（最大尺寸）与图片 `document`/`sticker` → 图片附件；`voice` / `audio` → 音频附件；非图片 `document` → 文件附件；`video` / `video_note` → 视频附件（只传元数据，不下载）；
+  - 媒体归一：`photo`（最大尺寸）与图片 `document`/`sticker` → 图片附件；`voice` / `audio` → 音频附件；非图片 `document` → 文件附件；`video` / `video_note` → 视频附件（`collect` 后在 `limits.video` 内下载字节，交给 omni 或缓存路径）；
   - 图片/音频/文件在 `collect` 后通过 `getFile` 取 `file_path`，再从 `/file/bot<token>/<path>` 下载受 `limits` 限制的字节；视频不调用 `getFile`。
 - 出站：`text` → `sendMessage`，单段 4000 字符自动切分；`voice` → `sendAudio`（multipart 上传 `reply.wav/ogg/mp3/m4a`，按返回 MIME 选择扩展名），首段带 `reply_to_message_id` 与 `allow_sending_without_reply`；若已发语音，后续文本不再重复引用。
 - 长轮询不需要公网 Webhook；群里接收所有消息需在 BotFather 用 `/setprivacy` 关闭隐私模式，或保持父插件「群聊只理会 @ 机器人」。
@@ -496,4 +495,4 @@ npm run test:docker  # 真实 WhaleLife Linux 镜像端到端测试（父插件 
   - **Phase 2 音频/文件 + ASR/TTS**：QQ 语音事件走 `collect/submit` 两阶段，父插件调用假 `omni.transcribe` 把转写文本送入模型上下文；QQ 文件事件由子插件收集字节、父插件交给假 `omni.read` 处理为 `【文件：note.txt · 听说读写处理】` 资料送入模型上下文；`voice_only` 下父插件调用假 `omni.synthesize`，子插件用 OneBot `record` 段发出合成语音（两次回复均为 record，无文本）；
   - 多账号重建：通过 QQ 子插件设置 API 保存 v2 `accounts` 列表（主账号 `123456` 在线 + 第二账号 `qq-alt` 停用），子插件重建后两账号并存，父插件总览同时显示 `123456`（online）与 `qq-alt`（disabled），v2 配置正确落盘；
   - 父子配置正确落盘，宿主日志无 `ERROR`。
-- 飞书、Telegram、Discord 目前用协议级替身验证了长连接/轮询/帧解析、消息与附件归一化、两阶段收集、视频下载、图片/语音出站与令牌脱敏，**尚未用真实平台账号做联网验收**；QQ 端到端也只用了假 OneBot 服务与假 omni 插件，真实 SnowLuma/真实 QQ 账号/真实 ZONOS 或 omni 服务尚未在本轮测试。上线前请先用测试账号在对应平台逐项验证。
+- 飞书、Telegram、Discord 目前用协议级替身验证了长连接/轮询/帧解析、消息与附件归一化、两阶段收集、视频下载、图片/语音出站与令牌脱敏，**尚未用真实平台账号做联网验收**；QQ 端到端也只用了假 OneBot 服务与假 omni 插件，真实 SnowLuma/真实 QQ 账号/真实 omni 服务尚未在本轮测试。上线前请先用测试账号在对应平台逐项验证。

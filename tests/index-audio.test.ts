@@ -63,21 +63,14 @@ async function setup(initial: Record<string, any>) {
   return { env, host, service, transcribe, mediaDir };
 }
 
-test("音频服务优先使用 omni（听说读写）：ASR 与 TTS 都走 omni，不再调用 zonos/voice", async () => {
+test("音频服务使用 omni（听说读写）：ASR 与 TTS 都走 omni，不回退旧语音插件", async () => {
   const calls: Array<{ via: string; kind: string; input: any }> = [];
   const omni = {
     featureEnabled: async () => true,
     transcribe: async (input: any) => { calls.push({ via: "omni", kind: "asr", input }); return { text: "omni 转写文字", durationMs: 10 }; },
     synthesize: async (input: any) => { calls.push({ via: "omni", kind: "tts", input }); return { mime: "audio/ogg", base64: "T01OSQ==", bytes: 5 }; },
   };
-  const zonos = {
-    transcribe: async () => { calls.push({ via: "zonos", kind: "asr", input: null }); return { text: "zonos 不应被调用" }; },
-    synthesize: async () => { calls.push({ via: "zonos", kind: "tts", input: null }); return { mime: "audio/wav", base64: "Wk9OT1M=" }; },
-  };
-  const voice = {
-    synthesize: async () => { calls.push({ via: "voice", kind: "tts", input: null }); return { mime: "audio/wav", base64: "Vk9JQ0U=" }; },
-  };
-  const { service, transcribe } = await setup({ omni, zonos, voice });
+  const { service, transcribe } = await setup({ omni });
   const plan = await service.prepareOutbound({ channel: "qq", account: "acc", peer: "direct:1", text: "你好" });
   assert.equal(plan.text, "", "voice_only 只发语音");
   assert.deepEqual(plan.voice, { mime: "audio/ogg", base64: "T01OSQ==" });
@@ -100,7 +93,7 @@ test("音频服务优先使用 omni（听说读写）：ASR 与 TTS 都走 omni�
   assert.equal(status.stats.tts.synthesized, 1);
 });
 
-test("omni 关闭/失败时自动回退：omni→zonos→voice；ASR 保留占位并记录警告；全部不可用返回未安装 TTS", async () => {
+test("omni 失败/关闭时：TTS 回退文本并记录错误，ASR 直接缓存音频路径；omni 被移除时同样缓存", async () => {
   const calls: string[] = [];
   let omniListen = true;
   let omniSpeak = true;
@@ -109,63 +102,78 @@ test("omni 关闭/失败时自动回退：omni→zonos→voice；ASR 保留占�
     transcribe: async () => { calls.push("omni:asr"); throw new Error("omni ASR 挂了"); },
     synthesize: async () => { calls.push("omni:tts"); throw new Error("omni TTS 超时"); },
   };
-  const zonos = {
-    transcribe: async () => { calls.push("zonos:asr"); return { text: "zonos 转写文字" }; },
-    synthesize: async () => { calls.push("zonos:tts"); return { mime: "audio/wav", base64: "Wk9OT1M=" }; },
-  };
-  const voice = {
-    synthesize: async () => { calls.push("voice:tts"); return { mime: "audio/wav", base64: "Vk9JQ0U=" }; },
-  };
-  const { env, service, host, transcribe } = await setup({ omni, zonos, voice });
-  // omni 失败 → zonos 接手成功
+  const { env, service, host, transcribe } = await setup({ omni });
+  // omni TTS 失败 → 回退文本并带 ttsError；omni ASR 失败 → 直接缓存音频路径（不再尝试任何旧插件）
   const plan = await service.prepareOutbound({ channel: "qq", account: "acc", peer: "direct:1", text: "你好" });
-  assert.equal(plan.voice?.base64, "Wk9OT1M=", "omni 失败后回退 zonos");
-  assert.deepEqual(calls.slice(-2), ["omni:tts", "zonos:tts"]);
+  assert.equal(plan.text, "你好", "TTS 失败回退文本");
+  assert.equal(plan.voice, undefined);
+  assert.match(plan.ttsError ?? "", /omni TTS 超时/);
+  assert.deepEqual(calls, ["omni:tts"]);
   const done = await transcribe(new TextEncoder().encode("OggS"));
   assert.equal(done.action, "dispatch");
-  if (done.action === "dispatch") assert.match(done.message.text, /\[语音\] zonos 转写文字/);
-  assert.deepEqual(calls.slice(-2), ["omni:asr", "zonos:asr"]);
-  const status = await service.status();
-  assert.equal(status.stats.media.transcribed, 1);
-  assert.equal(status.stats.media.asrFailed, 0, "回退成功不计 ASR 失败");
-  assert.equal(status.stats.tts.synthesized, 1);
+  if (done.action === "dispatch") {
+    assert.match(done.message.text, /【未处理音频已缓存：voice\.ogg】/);
+    assert.match(done.message.text, /路径：/);
+    assert.match(done.message.text, /语音转写未成功/);
+  }
+  assert.deepEqual(calls, ["omni:tts", "omni:asr"]);
+  assert.ok(env.logs.some((entry) => entry.level === "warn" && /omni ASR 调用失败/.test(entry.message)));
+  let status = await service.status();
+  assert.equal(status.stats.media.transcribed, 0);
+  assert.equal(status.stats.media.asrFailed, 1);
+  assert.equal(status.stats.media.cached, 1);
+  assert.equal(status.stats.tts.failed, 1);
+  assert.equal(status.stats.tts.noService, 0);
 
-  // omni 功能关闭（或服务重载置空）：跳过 omni；zonos 合成失败 → voice 兜底成功
+  // omni 功能关闭：跳过 omni 调用；TTS 无可用服务报未安装并回退文本；ASR 直接缓存
   omniSpeak = false;
   omniListen = false;
   calls.length = 0;
-  (zonos as any).synthesize = async () => { calls.push("zonos:tts"); throw new Error("zonos TTS 失败"); };
-  (zonos as any).transcribe = async () => { calls.push("zonos:asr"); throw new Error("zonos ASR 超时"); };
-  const fallbackVoice = await service.prepareOutbound({ channel: "qq", account: "acc", peer: "direct:1", text: "再来" });
-  assert.equal(fallbackVoice.voice?.base64, "Vk9JQ0U=");
-  assert.deepEqual(calls, ["zonos:tts", "voice:tts"], "omni 关闭时不调用；zonos 失败后 voice 兜底");
-  calls.length = 0;
+  const disabledPlan = await service.prepareOutbound({ channel: "qq", account: "acc", peer: "direct:1", text: "再来" });
+  assert.equal(disabledPlan.text, "再来");
+  assert.equal(disabledPlan.voice, undefined);
+  assert.match(disabledPlan.ttsError ?? "", /未安装可用的 TTS 服务/);
+  assert.deepEqual(calls, [], "omni 关闭时不调用");
   const asrFailed = await transcribe(new TextEncoder().encode("OggS2"));
   assert.equal(asrFailed.action, "dispatch");
   if (asrFailed.action === "dispatch") {
     assert.match(asrFailed.message.text, /【未处理音频已缓存：voice\.ogg】/);
-    assert.match(asrFailed.message.text, /路径：/);
     assert.match(asrFailed.message.text, /语音转写未成功/);
   }
-  assert.deepEqual(calls, ["zonos:asr"], "omni 关闭不调用；zonos ASR 失败后缓存音频路径");
-  const failedStatus = await service.status();
-  assert.equal(failedStatus.stats.media.transcribed, 1);
-  assert.equal(failedStatus.stats.media.asrFailed, 1);
-  assert.equal(failedStatus.stats.media.cached, 1);
-  assert.ok(env.logs.some((entry) => entry.level === "warn" && /ASR 服务调用失败/.test(entry.message) && /zonos ASR 超时/.test(JSON.stringify(entry.detail))));
-  // 服务重载置空后，配置仍可继续回退/降级
-  host.set("zonos", null);
-  host.set("voice", null);
+  assert.deepEqual(calls, [], "omni 关闭时不调用其 transcribe，也不存在旧插件回退");
+  status = await service.status();
+  assert.equal(status.stats.media.asrFailed, 2);
+  assert.equal(status.stats.media.cached, 2);
+  assert.equal(status.stats.tts.noService, 1);
+  assert.equal(status.stats.tts.failed, 1);
+
+  // omni 服务被移除：TTS 仍回退文本报未安装；ASR 无提供者 → 跳过并缓存
+  host.set("omni", null);
+  calls.length = 0;
+  const removedPlan = await service.prepareOutbound({ channel: "qq", account: "acc", peer: "direct:1", text: "还在" });
+  assert.equal(removedPlan.text, "还在");
+  assert.equal(removedPlan.voice, undefined);
+  assert.match(removedPlan.ttsError ?? "", /未安装可用的 TTS 服务/);
+  const missing = await transcribe(new TextEncoder().encode("OggS3"));
+  if (missing.action === "dispatch") {
+    assert.match(missing.message.text, /【未处理音频已缓存：voice\.ogg】/);
+    assert.match(missing.message.text, /未安装或未启用「听说读写」（omni）插件的「听」或其它 ASR 服务/);
+  }
+  assert.deepEqual(calls, [], "omni 被移除后不再有任何语音提供者");
+  status = await service.status();
+  assert.equal(status.stats.media.asrSkipped, 1);
+  assert.equal(status.stats.media.cached, 3);
+  assert.equal(status.stats.tts.noService, 2);
 });
 
-test("omni 关闭时跳过调用；全部 TTS 不可用时报未安装，ASR 全部失败保留占位并计数", async () => {
+test("omni 关闭时跳过调用；全部 TTS 不可用时报未安装，ASR 缓存音频并计数", async () => {
   const calls: string[] = [];
   const omni = {
     featureEnabled: async () => false,
     transcribe: async () => { calls.push("omni:asr"); return { text: "不应调用" }; },
     synthesize: async () => { calls.push("omni:tts"); return { mime: "audio/wav", base64: "T05J" }; },
   };
-  const { env, service, transcribe } = await setup({ omni, zonos: null, voice: null });
+  const { env, service, transcribe } = await setup({ omni });
   const plan = await service.prepareOutbound({ channel: "qq", account: "acc", peer: "direct:1", text: "你好" });
   assert.equal(plan.text, "你好");
   assert.equal(plan.voice, undefined);
@@ -196,7 +204,7 @@ test("文件与视频优先交给 omni.read（听说读写）；omni 调用失�
       return { kind: input.kind === "video" ? "video" : "text", text: input.kind === "video" ? "视频抽帧摘要" : "文件抽取正文" };
     },
   };
-  const { host, service, mediaDir } = await setup({ omni, zonos: null, voice: null });
+  const { host, service, mediaDir } = await setup({ omni });
   const submit = async (messageId: string, attachments: any[]) => {
     const collected = await service.ingest({
       channel: "qq", account: "acc", kind: "direct", conversationId: "100", senderId: "200",

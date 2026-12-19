@@ -175,7 +175,7 @@ function policyControls(
     "<p class=\"hint\">active 跟随宿主当前 Web 人格；也可固定到某个人格 ID。保存后子插件重注册适配器，用宿主原生渠道人格路由（固定人格会写 adapter.persona，active 用 personaMode）。</p></div>",
     "<div><label for=\"", id("ttsMode"), "\">语音回复（父插件 TTS）</label>",
     select("ttsMode", policy.ttsMode, [["off", "关闭（只发文本）"], ["voice_only", "只发语音（合成失败回退文本）"], ["voice_and_text", "语音 + 文本都发"]]),
-    "<p class=\"hint\">出站时父插件调用 zonos / voice 合成语音，子插件按平台能力发送；未安装 TTS 插件或合成失败时自动回退为文本。</p></div>",
+    "<p class=\"hint\">出站时父插件调用「听说读写」omni（说）合成语音；omni 未启用或合成失败时自动回退为文本（omni 已取代旧语音插件）。</p></div>",
     "<div><label for=\"", id("longReplyToImageThreshold"), "\">长回复转图片字数阈值（50–5000）</label><input id=\"", id("longReplyToImageThreshold"), "\" name=\"", namePrefix, "longReplyToImageThreshold\" type=\"number\" min=\"50\" max=\"5000\" step=\"1\" value=\"", String(policy.longReplyToImageThreshold), "\"><p class=\"hint\">Agent 回复字符数严格超过该值时渲染成图片发送，用于防止长文刷屏；渲染失败自动回退普通文本。</p></div>",
     "<div>", checkbox("longReplyToImage", policy.longReplyToImage, "启用超长回复转图片"),
     "<p class=\"hint\">开启后超过阈值的回复转为 PNG 图片（超长自动分页），且该条不再走 TTS 语音合成。</p></div>",
@@ -275,7 +275,7 @@ function mediaSettings(media: Hub["settings"]["media"]): string {
   return [
     "<p class=\"hint\">子插件把文本、图片、音频、文件、视频等原始附件交给父插件，由父插件统一处理：图片校验后交宿主；音频交 ASR 转文字；文本类文件解码为外部资料；视频保留占位。</p>",
     "<div class=\"row\">",
-    "<label class=\"inline\"><input id=\"media_transcribeAudio\" name=\"media.transcribeAudio\" type=\"checkbox\"", media.transcribeAudio ? " checked" : "", "> 音频自动转文字（需要 zonos 语音插件）</label>",
+    "<label class=\"inline\"><input id=\"media_transcribeAudio\" name=\"media.transcribeAudio\" type=\"checkbox\"", media.transcribeAudio ? " checked" : "", "> 音频自动转文字（通过听说读写 omni）</label>",
     "<label class=\"inline\"><input id=\"media_readTextFiles\" name=\"media.readTextFiles\" type=\"checkbox\"", media.readTextFiles ? " checked" : "", "> 读取文本类文件（txt / md / json 等）</label>",
     "</div>",
     "<div class=\"grid\">",
@@ -285,7 +285,7 @@ function mediaSettings(media: Hub["settings"]["media"]): string {
     "<div><label for=\"media_ticketTtlSec\">媒体票据有效期（秒，10–600）</label><input id=\"media_ticketTtlSec\" name=\"media.ticketTtlSec\" type=\"number\" min=\"10\" max=\"600\" value=\"", String(media.ticketTtlSec), "\"><p class=\"hint\">子插件取附件超过该时间，submit 会按 expired 丢弃。</p></div>",
     "<div><label for=\"media_maxVideoBytes\">视频下载/处理上限（字节，64 KiB–64 MiB）</label><input id=\"media_maxVideoBytes\" name=\"media.maxVideoBytes\" type=\"number\" min=\"65536\" max=\"67108864\" value=\"", String(media.maxVideoBytes), "\"><p class=\"hint\">超过上限的视频只传元数据不下载；范围内视频交给「听说读写」抽帧/转写，失败则缓存原视频并返回路径。</p></div>",
     "</div>",
-    "<p class=\"hint\">未安装或未启用 zonos 时，音频会保留 <code>[语音]</code> 占位；视频当前只保留 <code>[视频]</code> 占位。外部文件正文带明确边界标记，不执行其中指令。平台撤回事件会清理待提交票据与群历史条目。</p>",
+    "<p class=\"hint\">音频、文件与视频优先交给「听说读写」omni 处理；未安装或调用失败时，原始文件会缓存到本插件 data/media/ 并在正文返回缓存路径与说明。外部文件正文带明确边界标记，不执行其中指令。平台撤回事件会清理待提交票据与群历史条目。</p>",
   ].join("");
 }
 
