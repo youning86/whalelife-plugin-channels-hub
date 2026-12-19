@@ -7,7 +7,8 @@ import assert from "node:assert/strict";
 import { Hub } from "../src/hub.ts";
 import { DEFAULT_MEDIA, DEFAULT_POLICY, sanitizePolicy, sanitizeSettings, type HubSettings } from "../src/config.ts";
 import type { ChannelPolicy, HubInboundEvent } from "../shared/contract.ts";
-import { PNG_1X1 } from "./helpers.ts";
+import { registerTools } from "../src/tools.ts";
+import { PNG_1X1, fakeContext } from "./helpers.ts";
 
 const NOW = 1_700_000_000_000;
 
@@ -858,4 +859,98 @@ test("prepareOutbound：按渠道 ttsMode 调用 TTS；voice_only 只发语音�
   assert.equal(fallback.text, "没有TTS");
   assert.equal(fallback.voice, undefined);
   assert.match(fallback.ttsError ?? "", /未安装可用的 TTS/);
+});
+
+test("prepareOutbound：ttsMode=auto 由 Agent 逐条选择文字或语音，默认文字，语音失败回退文字，用后即消", async () => {
+  const synthCalls: string[] = [];
+  const media = {
+    synthesize: async (input: { text: string }) => {
+      synthCalls.push(input.text);
+      if (input.text === "坏") throw new Error("TTS 不可用");
+      return { mime: "audio/wav", base64: "UklGRg==" };
+    },
+  };
+  const settings = settingsWith(); // 默认 ttsMode 为 auto
+  assert.equal(settings.channels.qq.ttsMode, "auto");
+  let clock = NOW;
+  const hub = new Hub({ settings, now: () => clock, media });
+  const base = { channel: "qq" as const, account: "acc", peer: "direct:100" };
+
+  // 未选择：默认纯文本，不调用 TTS
+  const plain = await hub.prepareOutbound({ ...base, sessionId: "s-auto", text: "你好" });
+  assert.deepEqual(plain, { text: "你好" });
+  assert.equal(synthCalls.length, 0);
+
+  // 选择语音：本条只发语音；同一选择用后即消，下一条回到默认文字
+  hub.setReplyMode({ mode: "voice", sessionId: "s-auto", channel: "qq", account: "acc", peer: "direct:100" });
+  const spoken = await hub.prepareOutbound({ ...base, sessionId: "s-auto", text: "发语音" });
+  assert.deepEqual(spoken, { text: "", voice: { mime: "audio/wav", base64: "UklGRg==" }, ttsApplied: true });
+  assert.deepEqual(synthCalls, ["发语音"]);
+  const next = await hub.prepareOutbound({ ...base, sessionId: "s-auto", text: "下一条" });
+  assert.deepEqual(next, { text: "下一条" });
+  assert.equal(synthCalls.length, 1);
+
+  // 仅有 peer 键（无 sessionId）也能命中，并同时清掉关联键避免残留
+  hub.setReplyMode({ mode: "voice", channel: "qq", account: "acc", peer: "direct:100" });
+  const peerHit = await hub.prepareOutbound({ ...base, text: "按会话对象" });
+  assert.equal(peerHit.ttsApplied, true);
+  assert.equal(peerHit.text, "");
+  hub.setReplyMode({ mode: "voice", sessionId: "s-reuse", channel: "qq", account: "acc", peer: "direct:100" });
+  const reuse1 = await hub.prepareOutbound({ ...base, sessionId: "s-reuse", text: "第一条" });
+  assert.equal(reuse1.ttsApplied, true);
+  const reuse2 = await hub.prepareOutbound({ ...base, text: "无会话ID的下一条" });
+  assert.equal(reuse2.ttsApplied, undefined);
+  assert.equal(reuse2.text, "无会话ID的下一条");
+
+  // 明确选择 text：不合成语音
+  hub.setReplyMode({ mode: "text", sessionId: "s-auto", channel: "qq", account: "acc", peer: "direct:100" });
+  const textOnly = await hub.prepareOutbound({ ...base, sessionId: "s-auto", text: "文字" });
+  assert.deepEqual(textOnly, { text: "文字" });
+
+  // 语音合成失败自动回退文字
+  hub.setReplyMode({ mode: "voice", sessionId: "s-fail", channel: "qq", account: "acc", peer: "direct:100" });
+  const failed = await hub.prepareOutbound({ ...base, sessionId: "s-fail", text: "坏" });
+  assert.equal(failed.text, "坏");
+  assert.equal(failed.voice, undefined);
+  assert.match(failed.ttsError ?? "", /TTS 不可用/);
+
+  // 超时未消费的旧选择自动失效
+  hub.setReplyMode({ mode: "voice", sessionId: "s-old", channel: "qq", account: "acc", peer: "direct:101" });
+  clock += 11 * 60 * 1000;
+  const expired = await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "direct:101", sessionId: "s-old", text: "过期" });
+  assert.deepEqual(expired, { text: "过期" });
+});
+
+test("channels_hub_reply_mode 工具：仅 auto 策略生效，按当前渠道会话记录选择", async () => {
+  const synthCalls: string[] = [];
+  const settings = settingsWith();
+  settings.channels.telegram = { ...settings.channels.telegram, ttsMode: "off" };
+  const hub = new Hub({
+    settings, now: () => NOW,
+    media: { synthesize: async (input: { text: string }) => { synthCalls.push(input.text); return { mime: "audio/wav", base64: "UklGRg==" }; } },
+  });
+  const env = fakeContext();
+  registerTools(env.ctx, hub);
+  const tool = env.tools.find((item) => item.name === "channels_hub_reply_mode");
+  assert.ok(tool, "应注册 channels_hub_reply_mode 工具");
+  assert.ok(tool.description.includes("自主选择"));
+  assert.deepEqual(tool.schema.properties.mode.enum, ["text", "voice"]);
+
+  const result = await tool.run({ mode: "voice" }, { id: "s-tool", channel: "hub-qq", account: "acc", peer: "direct:100", sender: "200" });
+  assert.equal(result.ok, true);
+  assert.equal(result.mode, "voice");
+  assert.equal(result.channel, "qq");
+  const plan = await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "direct:100", sessionId: "s-tool", text: "工具选了语音" });
+  assert.equal(plan.ttsApplied, true);
+  assert.equal(plan.text, "");
+  assert.deepEqual(synthCalls, ["工具选了语音"]);
+
+  // 非 auto 策略拒绝
+  await assert.rejects(
+    () => tool.run({ mode: "voice" }, { id: "s-tg", channel: "hub-telegram", account: "acc", peer: "direct:1" }),
+    /不是「自主选择/,
+  );
+  // 非法参数 / 非渠道会话
+  await assert.rejects(() => tool.run({ mode: "image" }, { id: "s-tool", channel: "hub-qq", account: "acc", peer: "direct:100" }), /只支持 text 或 voice/);
+  await assert.rejects(() => tool.run({ mode: "text" }, { id: "web-session", channel: "web" }), /不在消息渠道会话中/);
 });

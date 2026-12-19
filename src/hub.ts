@@ -129,6 +129,8 @@ export class Hub {
   #renderImage: ((text: string) => Buffer[]) | undefined;
   #onPolicyChanged: ((channels: ChannelId[]) => void) | undefined;
   #router: ChannelRouter;
+  /** Agent 通过 channels_hub_reply_mode 工具设置的一次性回复方式（会话/会话对象键 → 条目）。 */
+  #replyModes = new Map<string, { mode: "text" | "voice"; at: number; keys: string[] }>();
   #adapters = new Map<string, HubAdapterView>();
   #knownAccounts = new Map<ChannelId, Set<string>>();
   #seen = new Map<string, number>();
@@ -490,11 +492,75 @@ export class Hub {
     });
   }
 
+  /**
+   * 记录 Agent 对当前会话下一条回复的发送方式选择（仅在渠道策略 ttsMode="auto" 时生效）。
+   * 同时按宿主 sessionId 与 渠道/账号/peer 建索引，便于适配器出站时无需依赖单一字段即可命中。
+   */
+  setReplyMode(input: { mode: "text" | "voice"; sessionId?: string; channel?: string; account?: string; peer?: string }): { mode: "text" | "voice" } {
+    if (input?.mode !== "text" && input?.mode !== "voice") throw Error("回复方式只支持 text 或 voice");
+    const keys: string[] = [];
+    const sessionId = typeof input.sessionId === "string" ? input.sessionId.trim().slice(0, 200) : "";
+    const channel = typeof input.channel === "string" ? input.channel.trim().slice(0, 64) : "";
+    const account = typeof input.account === "string" ? input.account.trim().slice(0, 200) : "";
+    const peer = typeof input.peer === "string" ? input.peer.trim().slice(0, 300) : "";
+    if (sessionId) keys.push("s:" + sessionId);
+    if (channel && peer) keys.push("p:" + channel + "\0" + account + "\0" + peer);
+    if (!keys.length) throw Error("缺少当前渠道会话信息，无法设置回复方式");
+    this.#pruneReplyModes();
+    // 同一键的旧选择（上一轮/未消费）直接替换并清理其所有键，避免旧条目残留。
+    for (const [key, entry] of [...this.#replyModes]) {
+      if (!keys.some((candidate) => entry.keys.includes(candidate))) continue;
+      for (const entryKey of entry.keys) this.#replyModes.delete(entryKey);
+      this.#replyModes.delete(key);
+    }
+    const entry = { mode: input.mode, at: this.#now(), keys };
+    for (const key of keys) this.#replyModes.set(key, entry);
+    return { mode: entry.mode };
+  }
+
+  #pruneReplyModes(): void {
+    const now = this.#now();
+    const ttlMs = 10 * 60 * 1000;
+    for (const [key, entry] of [...this.#replyModes]) {
+      if (now - entry.at <= ttlMs) continue;
+      for (const entryKey of entry.keys) this.#replyModes.delete(entryKey);
+      this.#replyModes.delete(key);
+    }
+    // 兜底：条目数异常增长时删除最旧的选择。
+    if (this.#replyModes.size > 2000) {
+      const entries = [...new Set(this.#replyModes.values())].sort((a, b) => a.at - b.at);
+      for (const entry of entries.slice(0, entries.length - 1000)) {
+        for (const entryKey of entry.keys) this.#replyModes.delete(entryKey);
+      }
+    }
+  }
+
+  #consumeReplyMode(input: Pick<HubOutboundInput, "sessionId" | "channel" | "account" | "peer">): "text" | "voice" | null {
+    this.#pruneReplyModes();
+    const candidates: string[] = [];
+    if (typeof input.sessionId === "string" && input.sessionId.trim()) candidates.push("s:" + input.sessionId.trim());
+    if (input.channel && input.peer) candidates.push("p:" + input.channel + "\0" + (input.account ?? "") + "\0" + input.peer);
+    const matched: Array<{ mode: "text" | "voice"; at: number; keys: string[] }> = [];
+    for (const key of candidates) {
+      const entry = this.#replyModes.get(key);
+      if (entry && !matched.includes(entry)) matched.push(entry);
+    }
+    if (!matched.length) return null;
+    for (const entry of matched) {
+      for (const entryKey of entry.keys) this.#replyModes.delete(entryKey);
+    }
+    matched.sort((a, b) => b.at - a.at);
+    return matched[0].mode;
+  }
+
   async prepareOutbound(input: HubOutboundInput): Promise<HubOutboundPlan> {
     const text = stripSourceLabels(typeof input?.text === "string" ? input.text : "");
     if (!text.trim()) return { text };
     if (!CHANNEL_IDS.includes(input?.channel)) return { text };
     const policy = this.#policyFor(input.channel, input.account);
+    // Agent 自主选择：默认文字；Agent 本轮调用 channels_hub_reply_mode 选择 voice 时才合成语音（失败回退文字）。
+    const replyMode = this.#consumeReplyMode({ sessionId: input.sessionId, channel: input.channel, account: input.account, peer: input.peer });
+    const effectiveTtsMode = policy.ttsMode === "auto" ? (replyMode === "voice" ? "voice_only" : "off") : policy.ttsMode;
     let imageError = "";
     // 长回复转图片：严格超过阈值（按 Unicode 字符数）时转成 PNG；成功则跳过 TTS，避免同时发长语音/长文本刷屏。
     if (policy.longReplyToImage) {
@@ -524,7 +590,7 @@ export class Hub {
       }
     }
     const failedPlan = (plan: HubOutboundPlan): HubOutboundPlan => imageError ? { ...plan, imageError } : plan;
-    if (policy.ttsMode === "off") return failedPlan({ text });
+    if (effectiveTtsMode === "off") return failedPlan({ text });
     this.#stats.tts.requested += 1;
     const synthesize = this.#media?.synthesize;
     if (!synthesize) {
@@ -542,7 +608,7 @@ export class Hub {
         return failedPlan({ text, ttsError: "TTS 服务未返回音频" });
       }
       const mime = typeof audio.mime === "string" && audio.mime.trim() ? audio.mime.trim().slice(0, 80) : "audio/wav";
-      const keepText = policy.ttsMode === "voice_and_text";
+      const keepText = effectiveTtsMode === "voice_and_text";
       this.#stats.tts.synthesized += 1;
       return failedPlan({ text: keepText ? text : "", voice: { mime, base64: audio.base64 }, ttsApplied: true });
     } catch (error: any) {

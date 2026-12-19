@@ -35,7 +35,7 @@ export function adapterIdFor(channel: ChannelId): string {
 
 export type Permission = "off" | "ask" | "full";
 export type GroupSession = "member" | "group";
-export type TtsMode = "off" | "voice_only" | "voice_and_text";
+export type TtsMode = "off" | "voice_only" | "voice_and_text" | "auto";
 
 export type HubMediaSettings = {
   /** 收到音频附件时调用 ASR（需要语音插件提供 transcribe 服务）。 */
@@ -71,7 +71,7 @@ export type ChannelPolicy = {
   permission: Permission;
   /** 消息路由到的人格：'active' 跟随宿主当前人格；其它值必须是宿主中存在的人格 ID。 */
   persona: string;
-  /** 父插件出站 TTS：off 只用文本；voice_only 只发语音（合成失败回退文本）；voice_and_text 语音与文本都发。 */
+  /** 父插件出站 TTS：auto 由 Agent 逐条自主选择文字或语音（默认文字，语音合成失败回退文本）；off 只用文本；voice_only 只发语音（合成失败回退文本）；voice_and_text 语音与文本都发。 */
   ttsMode: TtsMode;
   /** 长回复转图片：Agent 回复超过 longReplyToImageThreshold 个字符时渲染成图片发送，主要用于防刷屏。 */
   longReplyToImage: boolean;
@@ -176,6 +176,8 @@ export type HubOutboundInput = {
   account: string;
   peer: string;
   text: string;
+  /** 宿主会话 ID（可选）；用于匹配 Agent 通过 tools 设置的逐条回复方式。 */
+  sessionId?: string;
 };
 
 export type SenderProfile = { nickname?: string; remark?: string };

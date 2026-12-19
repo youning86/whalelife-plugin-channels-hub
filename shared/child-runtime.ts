@@ -260,11 +260,13 @@ export class ChannelChild {
     if (this.#closed) return fallback;
     try {
       if (typeof this.hub.prepareOutbound !== "function") return fallback;
+      const sessionId = typeof (message as any).sessionId === "string" ? (message as any).sessionId : undefined;
       const plan = await this.hub.prepareOutbound({
         channel: this.channel,
         account: this.account,
         peer: message.peer,
         text: original,
+        ...(sessionId ? { sessionId } : {}),
       });
       if (!plan || typeof plan !== "object") return fallback;
       const voice = plan.voice && typeof plan.voice.base64 === "string" && plan.voice.base64

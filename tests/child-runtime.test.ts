@@ -286,6 +286,7 @@ test("prepareOutbound 调用父插件 TTS 策略，保留 voice 字段；父插�
   assert.deepEqual(plan, { text: "", voice: { mime: "audio/wav", base64: "UklGRg==" }, ttsApplied: true });
   assert.equal(hub.outboundCalls[0].channel, "qq");
   assert.equal(hub.outboundCalls[0].text, "原回复");
+  assert.equal(hub.outboundCalls[0].sessionId, "s", "子插件应把宿主 sessionId 传给父插件以匹配 Agent 的逐条语音选择");
   hub.prepareOutbound = async () => { throw new Error("TTS 炸了"); };
   const fallback = await child.prepareOutbound({ channel: "hub-qq", account: "123456", peer: "direct:100", sessionId: "s", text: "原回复", deliveryId: "d" } as any);
   assert.deepEqual(fallback, { text: "原回复" });

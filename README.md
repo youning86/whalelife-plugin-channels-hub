@@ -17,7 +17,7 @@
     - **omni 未安装或调用失败时的统一回退**：把原始音频/非文本文件/视频/无效图片落盘缓存到本插件 `data/media/`，在正文写入缓存绝对路径与说明；**单个缓存文件超过 `cacheMaxFileBytes` 上限的直接不保存**（只留原占位）；
     - **缓存保留与大小限制**：`data/media/` 所有照片/视频/语音/文件默认最多保留 **7 天**（`cacheRetentionDays` 可配置），单个缓存文件默认上限 **16 MiB**（`cacheMaxFileBytes` 可配置）；QQ 群文件/群空间上传通知（`group_upload`）默认不下载、不缓存，除非 LLM 主动要求保存；
     - 文本类文件缓存开关、最大附件数、票据有效期、视频上限、缓存保留天数/单文件上限均可配置；平台撤回/删除事件清理待提交票据与群历史；
-  - **出站 TTS**：父插件按渠道 `ttsMode` 调用 omni「说」合成语音（omni 未启用/不可用时自动回退文本）；`zonos` / `voice` 旧插件已被 omni 上位替代，不再接入；
+  - **出站 TTS**：父插件按渠道 `ttsMode` 调用 omni「说」合成语音（omni 未启用/不可用时自动回退文本）；默认 `ttsMode="auto"` 由 Agent 每轮通过 `channels_hub_reply_mode` 工具自主选择文字或语音（未调用默认文字；语音合成失败自动回退文字），也支持固定 `off` / `voice_only` / `voice_and_text`；`zonos` / `voice` 旧插件已被 omni 上位替代，不再接入；
   - **长回复转图片（防刷屏）**：出站前若回复字符数严格超过 `longReplyToImageThreshold` 且渠道开启 `longReplyToImage`，父插件用内置纯 Node 渲染器把回复排成白底长图 PNG（自动换行、Markdown 轻量降噪、超高自动分页），子插件按平台发送图片；可配置只发图片或同时发送文字版；渲染失败自动回退普通文本/TTS 流程；
   - 总览页与只读状态工具。
 - **子插件** 只做各自平台的协议收发与原始内容归一化：
@@ -108,6 +108,9 @@ WhaleLife 主干：人格、记忆、会话、模型、工具、回复
   │     该条跳过 TTS；keepText=false 只发图片、true 图片+文字都发
   │     渲染失败 → 记录 imageError，继续走下方普通文本/TTS 流程
   ├─ 该渠道 ttsMode = off → 返回 { text }
+  ├─ ttsMode = auto（默认）：读取 Agent 本轮通过 channels_hub_reply_mode 选择的一次性回复方式
+  │     text / 未选择 → 返回 { text }；voice → 按下方 voice_only 流程合成
+  │     （选择用后即消，10 分钟未消费自动过期；语音合成失败自动回退 { text, ttsError }）
   ├─ voice_only / voice_and_text：
   │     调用「听说读写」omni.synthesize（说，多风格远程 TTS），合成 { mime, base64 }
   │     voice_only → { text: "", voice }；合成失败/未启用 → 回退 { text, ttsError }
@@ -146,7 +149,7 @@ whalelife-plugin-channels-hub/
 │  ├─ text-image.ts            长回复转图片：纯 Node TrueType 解析/光栅化 + PNG 编码 + 自动换行分页
 │  ├─ hub.ts                   Hub 运行时（去重/限频/票据/媒体/群历史/统计/长回复转图片/TTS 策略）
 │  ├─ page.ts                  父插件统一设置页（左侧竖排标签 + 渠道卡片 + 账号标签 + 媒体/长回复转图片/TTS）
-│  └─ tools.ts                 只读工具 channels_hub_status
+│  └─ tools.ts                 工具 channels_hub_status（只读状态）与 channels_hub_reply_mode（Agent 自主选择本条文字/语音）
 ├─ assets/
 │  ├─ NotoSansSC-Medium-gb2312.ttf  内置中文字体子集（GB2312 常用字 + 英文/数字/标点）
 │  └─ OFL-NotoSansCJK.txt           字体授权（SIL Open Font License 1.1）
@@ -205,7 +208,7 @@ whalelife-plugin-channels-hub/
 | `groupSession` | `"member"` | `member`：每位成员独立会话（peer `group:<群>:<发送者>`）；`group`：整群共用一个会话（peer `group:<群>`）。兼容别名 `peerMode`（`member`/`per_member`/`shared`/`group` 等，见下方术语对照） |
 | `permission` | `"ask"` | 直接作为宿主渠道适配器的 `permission`：`off` / `ask` / `full` |
 | `persona` | `"active"` | 消息路由人格：`active` 跟随宿主当前 Web 人格；也可填宿主中存在的人格 ID（如 `whale`、`persona_xxx`），保存时校验存在性 |
-| `ttsMode` | `"off"` | 父插件出站 TTS：`off` 只发文本；`voice_only` 只发语音（合成失败回退文本）；`voice_and_text` 语音与文本都发 |
+| `ttsMode` | `"auto"` | 父插件出站 TTS：`auto` 默认由 Agent 每轮用 `channels_hub_reply_mode({mode:"text"|"voice"})` 自主选择本条文字或语音（不调用默认文字，语音合成失败自动回退文字）；`off` 只发文本；`voice_only` 只发语音（合成失败回退文本）；`voice_and_text` 语音与文本都发 |
 | `longReplyToImage` | `false` | 超长回复自动转图片（防刷屏）；仅当回复 Unicode 字符数严格大于阈值时生效，开启后该条不再走 TTS |
 | `longReplyToImageThreshold` | `300` | 长回复转图片的字数阈值（50–5000）；按 Unicode 字符数计算（emoji 记 1 个字） |
 | `longReplyToImageKeepText` | `false` | 转图片时是否同时发送文字版：`false` 只发图片；`true` 图片与原文文字都发 |
@@ -275,7 +278,7 @@ whalelife-plugin-channels-hub/
 ```jsonc
 {
   "channels": {
-    "qq": { "persona": "active", "permission": "ask", "ttsMode": "off", /* 渠道默认策略 */ }
+    "qq": { "persona": "active", "permission": "ask", "ttsMode": "auto", /* 渠道默认策略 */ }
   },
   "accounts": {
     "qq": {
@@ -492,15 +495,15 @@ whalelife-plugin-channels-hub/
 
 ```bash
 npm run check        # tsc --noEmit（需要本地 devDependencies：@types/node、typescript）
-npm test             # 138 项单元测试：父插件策略/账号覆盖/渠道级即时开关/长回复转图片/文字转 PNG 渲染/omni 音频与文件视频处理/媒体缓存回退/人格路由/L2主动插话 Router/Hub/媒体/入站清洗/引用与触发/撤回清理/可观测性统计/子运行时/页面（含左侧竖排标签与渠道隐藏） + 四个子插件多账号配置、渠道开关、协议、附件、图片出站、视频下载与 TTS 计划
+npm test             # 140 项单元测试：父插件策略/账号覆盖/渠道级即时开关/长回复转图片/文字转 PNG 渲染/omni 音频与文件视频处理/媒体缓存回退/人格路由/L2主动插话 Router/Hub/媒体/入站清洗/引用与触发/撤回清理/可观测性统计/子运行时/页面（含左侧竖排标签与渠道隐藏） + 四个子插件多账号配置、渠道开关、协议、附件、图片出站、视频下载与 TTS 计划
 npm run test:linux   # 构建 Dockerfile.test（node:24-alpine）并在容器内跑同一套单元测试
 npm run test:docker  # 真实 WhaleLife Linux 镜像端到端测试（父插件 + QQ 子插件 + 假 omni 听说读写可选服务）
 ```
 
 当前环境实测结果：
 
-- Windows Node 24.19：`npm run check` 通过；`npm test` **138/138 通过**。
-- Linux `node:24-alpine`：`npm run test:linux` **138/138 通过**。
+- Windows Node 24.19：`npm run check` 通过；`npm test` **140/140 通过**。
+- Linux `node:24-alpine`：`npm run test:linux` **140/140 通过**。
 - 真实 WhaleLife 镜像（`docker.lan/whalelife:latest`，0.1.25）：`npm run test:docker` 通过，验证了：
   - 父插件 `channels-hub`、子插件 `channels-hub/qq`、假 `omni`（听说读写）可选服务插件同时 `active`；
   - 子插件通过纯数据 RPC 调用父插件 `channels-hub` 服务（`policy` / `ingest` / `submit` / `prepareOutbound` / `reportAdapter`）；

@@ -40,6 +40,9 @@ test("sanitizePolicy 丢弃未知字段并收敛非法枚举/数值/前缀", () 
     activeInterjectCooldownSec: 0, activeInterjectUserCooldownSec: 999999,
     ignoredPrefixes: ["#", "#", "x".repeat(100), 5], unknownField: "ignored",
   });
+  assert.equal(DEFAULT_POLICY.ttsMode, "auto", "默认由 Agent 自主选择文字或语音");
+  assert.equal(sanitizePolicy({ ttsMode: "auto" }).ttsMode, "auto");
+  assert.equal(sanitizePolicy({ ttsMode: "bogus" }).ttsMode, "auto");
   assert.equal(policy.enabled, DEFAULT_POLICY.enabled);
   assert.equal(policy.direct, false);
   assert.equal(policy.group, DEFAULT_POLICY.group);
