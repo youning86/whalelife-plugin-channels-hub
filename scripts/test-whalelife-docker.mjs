@@ -3,17 +3,17 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 /**
- * 真实 WhaleLife Linux 镜像端到端测试（父插件 + QQ 子插件 + 假 zonos 语音插件）：
+ * 真实 WhaleLife Linux 镜像端到端测试（父插件 + QQ 子插件 + 假 omni 听说读写插件）：
  *   Phase 1（纯文本）：
  *     - 验证父/子插件 active、子插件适配器 hub-qq 注册成功、OneBot 连接并上报父插件总览；
  *     - 注入三条 QQ 私聊：被屏蔽关键词（200）、不在白名单（201）、允许的 ping（200）；
  *       前两条不触发模型也不发送，第三条走完 宿主模型 → adapter.send → OneBot send_private_msg。
  *   Phase 2（媒体 + ASR/TTS，由外部测试脚本通过父插件设置页保存策略后触发）：
  *     - 父插件广播 policy-changed，子插件 permission off → ask、ttsMode off → voice_only；
- *     - 假 zonos 插件作为可选服务提供 transcribe/synthesize；
+ *     - 假 omni（听说读写）插件作为可选服务提供 transcribe / synthesize / read；
  *     - 注入 QQ 语音：子插件按 collect/submit 收集音频字节 → 父插件 ASR 转写进入模型上下文；
  *       voice_only 下父插件 TTS 合成 WAV → 子插件发 OneBot record 段；
- *     - 注入 QQ 文本文件：子插件收集文件字节 → 父插件解码为【外部文件】资料进入模型上下文 → 同样语音回复。
+ *     - 注入 QQ 文本文件：子插件收集文件字节 → 父插件交给 omni.read（听说读写）处理为【文件：… · 听说读写处理】资料进入模型上下文 → 同样语音回复。
  *   - 核对父插件设置页/状态 API、配置落盘与宿主日志无 ERROR。
  *
  * 环境变量：
@@ -33,17 +33,23 @@ const image = process.env.WHALELIFE_IMAGE || "docker.lan/whalelife:latest";
 const password = process.env.WHALELIFE_TEST_PASSWORD || randomBytes(12).toString("hex");
 const container = `wl-channels-hub-test-${process.pid}-${Date.now().toString(36)}`;
 
-const FAKE_ZONOS = `export function apply(ctx) {
-  ctx.provide("zonos", {
+const FAKE_OMNI = `export function apply(ctx) {
+  ctx.provide("omni", {
     apiVersion: "1.0.0",
+    featureEnabled: async () => true,
     transcribe: async (input) => {
       const bytes = Buffer.from(String(input && input.base64 || ""), "base64");
-      return { text: "音频已被ASR转写（" + bytes.length + "字节）", engine: "fake-zonos" };
+      return { text: "音频已被ASR转写（" + bytes.length + "字节）", engine: "fake-omni" };
     },
     synthesize: async (input) => {
       const text = String(input && input.text || "");
       if (!text) throw new Error("没有要合成的文字");
       return { mime: "audio/wav", base64: Buffer.from("RIFFfake-TTS-WAV").toString("base64"), bytes: 15, voice: "fake" };
+    },
+    read: async (input) => {
+      const bytes = Buffer.from(String(input && input.base64 || ""), "base64");
+      if (input && input.kind === "video") return { kind: "video", text: "视频已被omni处理（" + bytes.length + "字节）", filename: input.filename || "" };
+      return { kind: "text", text: "omni文件资料：" + bytes.toString("utf8"), filename: input && input.filename || "" };
     },
   });
 }
@@ -204,10 +210,10 @@ async function main() {
     return;
   }
 
-  // 2) 文本文件：父插件读取外部文件资料进入模型上下文；同样以语音回复
+  // 2) 文本文件：父插件交给假 omni.read 处理为【文件：… · 听说读写处理】资料进入模型上下文；同样以语音回复
   socket.send(JSON.stringify(privateEvent(505, 200, [{ type: "file", data: { url: "http://127.0.0.1:19003/note.txt", file: "note.txt", name: "note.txt", file_size: 18 } }])));
   await wait(2600);
-  const filePrompt = state.modelPrompts.slice(promptsBefore).find((text) => text.includes("【外部文件：note.txt】") && text.includes("文件里的内容") && text.includes("PERSONA-WORK-2026"));
+  const filePrompt = state.modelPrompts.slice(promptsBefore).find((text) => text.includes("【文件：note.txt · 听说读写处理】") && text.includes("omni文件资料：文件里的内容") && text.includes("PERSONA-WORK-2026"));
   const replies = state.sent.slice(sentBefore).filter((item) => item.action === "send_private_msg" && item.userId === 200);
   const fileRecord = replies[1];
   const recordsOnly = replies.length === 2 && replies.every((item) => item.segments.length === 1 && item.segments[0].type === "record" && item.segments[0].file === "base64://" + TTS_BASE64 && !item.text);
@@ -279,10 +285,10 @@ async function main() {
   const dataDir = await mkdtemp(join(tmpdir(), "wl-channels-hub-"));
   const parentDir = join(dataDir, "plugins", "channels-hub");
   const qqDir = join(parentDir, "sub", "qq");
-  const zonosDir = join(dataDir, "plugins", "zonos");
+  const omniDir = join(dataDir, "plugins", "omni");
   await mkdir(join(parentDir, "data"), { recursive: true });
   await mkdir(join(qqDir, "data"), { recursive: true });
-  await mkdir(zonosDir, { recursive: true });
+  await mkdir(omniDir, { recursive: true });
   await mkdir(join(dataDir, "config"), { recursive: true });
   await mkdir(join(dataDir, "memory", "personas"), { recursive: true });
 
@@ -291,18 +297,19 @@ async function main() {
   await cp(join(root, "index.ts"), join(parentDir, "index.ts"));
   await cp(join(root, "src"), join(parentDir, "src"), { recursive: true });
   await cp(join(root, "shared"), join(parentDir, "shared"), { recursive: true });
+  await cp(join(root, "assets"), join(parentDir, "assets"), { recursive: true });
   await cp(join(root, "sub", "qq", "plugin.yaml"), join(qqDir, "plugin.yaml"));
   await cp(join(root, "sub", "qq", "index.ts"), join(qqDir, "index.ts"));
   await cp(join(root, "sub", "qq", "src"), join(qqDir, "src"), { recursive: true });
-  // 假 zonos 插件：只提供父插件可选的 transcribe / synthesize 服务
-  await writeFile(join(zonosDir, "plugin.yaml"), [
-    "id: zonos",
-    "name: 假 ZONOS 语音（集成测试）",
-    "description: 为 channels-hub 端到端测试提供假的 ASR/TTS 可选服务。",
+  // 假 omni（听说读写）插件：只提供父插件可选的 transcribe / synthesize / read 服务
+  await writeFile(join(omniDir, "plugin.yaml"), [
+    "id: omni",
+    "name: 假听说读写（集成测试）",
+    "description: 为 channels-hub 端到端测试提供假的 ASR/TTS/文件视频读取可选服务。",
     "version: 0.0.1",
     'apiVersion: "1.0.0"',
   ].join("\n") + "\n", "utf8");
-  await writeFile(join(zonosDir, "index.ts"), FAKE_ZONOS, "utf8");
+  await writeFile(join(omniDir, "index.ts"), FAKE_OMNI, "utf8");
 
   await writeFile(join(parentDir, "data", "config.json"), JSON.stringify({
     schemaVersion: 1,
@@ -377,15 +384,15 @@ async function main() {
       const body = await r.json();
       const parent = (body.plugins ?? []).find((item) => item.id === "channels-hub");
       const child = (body.plugins ?? []).find((item) => item.id === "channels-hub/qq");
-      const zonos = (body.plugins ?? []).find((item) => item.id === "zonos");
-      return parent && child && zonos ? body : null;
+      const omni = (body.plugins ?? []).find((item) => item.id === "omni");
+      return parent && child && omni ? body : null;
     });
     const parentState = hostStatus.plugins.find((item) => item.id === "channels-hub");
     const childState = hostStatus.plugins.find((item) => item.id === "channels-hub/qq");
-    const zonosState = hostStatus.plugins.find((item) => item.id === "zonos");
+    const omniState = hostStatus.plugins.find((item) => item.id === "omni");
     if (parentState.status !== "active") throw new Error(`父插件未激活：${JSON.stringify(parentState)}`);
     if (childState.status !== "active") throw new Error(`QQ 子插件未激活：${JSON.stringify(childState)}`);
-    if (zonosState.status !== "active") throw new Error(`假 zonos 插件未激活：${JSON.stringify(zonosState)}`);
+    if (omniState.status !== "active") throw new Error(`假 omni 插件未激活：${JSON.stringify(omniState)}`);
 
     const parentPage = await fetch(base + "/plugins/channels-hub/", { headers });
     if (parentPage.status !== 200) throw new Error(`父插件设置页返回 HTTP ${parentPage.status}`);
@@ -495,7 +502,7 @@ async function main() {
       hostPort: port,
       parent: { id: "channels-hub", version: parentState.version, status: parentState.status },
       child: { id: "channels-hub/qq", version: childState.version, status: childState.status },
-      optionalProvider: { id: "zonos", status: zonosState.status },
+      optionalProvider: { id: "omni", status: omniState.status },
       adapter,
       phase1Stats: parentApi.stats,
       finalStats: finalStatus.stats,
@@ -510,7 +517,7 @@ async function main() {
         parentAdapters: multiParent.adapters.filter((item) => item.channel === "qq").map((item) => ({ account: item.account, state: item.state })),
       },
       checks: [
-        "parent + qq child + fake zonos plugins active", "parent/child settings pages", "parent service RPC from child",
+        "parent + qq child + fake omni plugins active", "parent/child settings pages", "parent service RPC from child",
         "adapter hub-qq registered and reported online", "OneBot connection + get_login_info",
         "parent blocked keyword and user_not_allowed filtering", "allowed text message reached fake model",
         "text reply sent back through adapter.send to OneBot",
@@ -519,7 +526,7 @@ async function main() {
         "second persona prompt (PERSONA-WORK-2026) used in model context",
         "two-phase collect/submit attachment flow for QQ audio and file",
         "parent ASR transcribes audio attachment into model context",
-        "parent reads text file attachment as external file context",
+        "parent reads text file attachment via fake omni.read into model context",
         "parent TTS synthesize + QQ record segment outbound (voice_only)",
         "multi-account v2 config rebuild: main account online + second disabled account reported to parent",
         "config persistence", "no ERROR logs",

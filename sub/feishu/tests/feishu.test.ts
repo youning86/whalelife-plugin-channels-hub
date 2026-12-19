@@ -412,7 +412,7 @@ test("飞书群触发增强：parent_id 引用 Bot 视作 @、开头称呼机器
   assert.deepEqual(h.revokes.at(-1), { messageId: "om_1", conversationId: "oc_1" });
 });
 
-test("飞书附件归一化：音频/文件/视频交给父插件，视频不下载字节；音频资源按 file 类型取块", async () => {
+test("飞书附件归一化：音频/文件/视频交给父插件，视频在 limits.video 内下载资源；音频资源按 file 类型取块", async () => {
   const h = feishuHarness();
   const audioEvent = sqlEvent({ message: { message_id: "om_audio", message_type: "audio", content: JSON.stringify({ file_key: "file_audio", file_name: "voice.opus" }), mentions: [] } });
   await h.client.handleEvent(audioEvent);
@@ -425,7 +425,7 @@ test("飞书附件归一化：音频/文件/视频交给父插件，视频不下
     assert.equal(item.event.text, "", "占位/转写由父插件统一生成");
     assert.equal(item.event.hasMedia, true);
   }
-  const limits = { image: 4 * 1024 * 1024, audio: 16 * 1024 * 1024, file: 1024 * 1024, video: 0, maxAttachments: 32 };
+  const limits = { image: 4 * 1024 * 1024, audio: 16 * 1024 * 1024, file: 1024 * 1024, video: 32 * 1024 * 1024, maxAttachments: 32 };
   const audio = await h.delivered[0].options.collectAttachments(limits);
   assert.equal(audio[0].kind, "audio");
   assert.equal(audio[0].filename, "voice.opus");
@@ -439,8 +439,8 @@ test("飞书附件归一化：音频/文件/视频交给父插件，视频不下
   const video = await h.delivered[2].options.collectAttachments(limits);
   assert.equal(video[0].kind, "video");
   assert.equal(video[0].filename, "clip.mp4");
-  assert.equal(video[0].data, undefined);
-  assert.equal(h.calls.some((call) => call.path.includes("vk1")), false, "视频不下载资源");
+  assert.ok(video[0].data instanceof Uint8Array, "视频在 limits.video 内下载字节");
+  assert.equal(h.calls.some((call) => call.path.includes("vk1?type=file")), true, "视频资源按 type=file 下载");
 });
 
 test("FeishuClient 出站 TTS：上传音频文件并以文件消息发送，文本照常发送", async () => {

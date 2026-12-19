@@ -181,7 +181,7 @@ test("Discord Gateway：Hello → Identify → 心跳 → READY → MESSAGE_CREA
   await flush();
 });
 
-test("Discord 附件归一化：图片/音频/文件/视频按类型交出，视频不下载字节", async () => {
+test("Discord 附件归一化：图片/音频/文件/视频按类型交出，视频在 limits.video 内下载字节", async () => {
   const h = discordHarness();
   await h.client.start();
   await waitFor(() => h.sockets.length === 1);
@@ -209,15 +209,15 @@ test("Discord 附件归一化：图片/音频/文件/视频按类型交出，视
   const event = h.delivered[0].event;
   assert.equal(event.text, "", "媒体占位由父插件统一生成");
   assert.equal(event.hasMedia, true);
-  const attachments = await h.delivered[0].options.collectAttachments({ image: 4 * 1024 * 1024, audio: 16 * 1024 * 1024, file: 1024 * 1024, video: 0, maxAttachments: 32 });
+  const attachments = await h.delivered[0].options.collectAttachments({ image: 4 * 1024 * 1024, audio: 16 * 1024 * 1024, file: 1024 * 1024, video: 32 * 1024 * 1024, maxAttachments: 32 });
   assert.deepEqual(attachments.map((item: any) => item.kind), ["image", "audio", "file", "video"]);
   assert.deepEqual(attachments[0].data, PNG_1X1);
   assert.equal(attachments[1].mime, "audio/ogg");
   assert.ok(attachments[1].data instanceof Uint8Array);
   assert.equal(attachments[2].filename, "note.txt");
   assert.ok(attachments[2].data instanceof Uint8Array);
-  assert.equal(attachments[3].data, undefined);
-  assert.equal(h.calls.some((call) => call.path === "/clip.mp4"), false, "视频不下载");
+  assert.ok(attachments[3].data instanceof Uint8Array, "视频在 limits.video 内下载字节");
+  assert.equal(h.calls.some((call) => call.path === "/clip.mp4"), true, "视频下载");
   h.client.stop();
 });
 

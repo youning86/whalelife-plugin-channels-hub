@@ -50,6 +50,8 @@ export type HubMediaSettings = {
   maxAttachments: number;
   /** 媒体两阶段收集的票据有效期（秒，10–600）；超时后 submit 按 expired 丢弃。 */
   ticketTtlSec: number;
+  /** 视频下载/处理上限（字节，64 KiB–64 MiB）；超过时子插件只传元数据，不下载视频字节。 */
+  maxVideoBytes: number;
 };
 
 export type ChannelPolicy = {
@@ -306,6 +308,8 @@ export type HubMediaStats = {
   dropped: number;
   /** 因平台撤回清理掉的待提交媒体票据数。 */
   recalled: number;
+  /** 未处理媒体（音频/文件/视频/无效图片）落盘缓存为本地路径的次数。 */
+  cached: number;
 };
 
 /** TTS 出站统计（父插件 prepareOutbound 时累计）。 */

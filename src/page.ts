@@ -283,6 +283,7 @@ function mediaSettings(media: Hub["settings"]["media"]): string {
     "<div><label for=\"media_textFileMaxChars\">单个文本文件最多读入字符数（100–12000）</label><input id=\"media_textFileMaxChars\" name=\"media.textFileMaxChars\" type=\"number\" min=\"100\" max=\"12000\" value=\"", String(media.textFileMaxChars), "\"></div>",
     "<div><label for=\"media_maxAttachments\">单轮最大附件数（1–32）</label><input id=\"media_maxAttachments\" name=\"media.maxAttachments\" type=\"number\" min=\"1\" max=\"32\" value=\"", String(media.maxAttachments), "\"></div>",
     "<div><label for=\"media_ticketTtlSec\">媒体票据有效期（秒，10–600）</label><input id=\"media_ticketTtlSec\" name=\"media.ticketTtlSec\" type=\"number\" min=\"10\" max=\"600\" value=\"", String(media.ticketTtlSec), "\"><p class=\"hint\">子插件取附件超过该时间，submit 会按 expired 丢弃。</p></div>",
+    "<div><label for=\"media_maxVideoBytes\">视频下载/处理上限（字节，64 KiB–64 MiB）</label><input id=\"media_maxVideoBytes\" name=\"media.maxVideoBytes\" type=\"number\" min=\"65536\" max=\"67108864\" value=\"", String(media.maxVideoBytes), "\"><p class=\"hint\">超过上限的视频只传元数据不下载；范围内视频交给「听说读写」抽帧/转写，失败则缓存原视频并返回路径。</p></div>",
     "</div>",
     "<p class=\"hint\">未安装或未启用 zonos 时，音频会保留 <code>[语音]</code> 占位；视频当前只保留 <code>[视频]</code> 占位。外部文件正文带明确边界标记，不执行其中指令。平台撤回事件会清理待提交票据与群历史条目。</p>",
   ].join("");
@@ -295,7 +296,7 @@ export function statsDetailText(stats: HubStatus["stats"]): string {
   if (reasons.length) parts.push("丢弃原因 " + reasons.join(" / "));
   const media = stats?.media;
   if (media) {
-    parts.push("媒体 附件 " + media.attachments + " / 图片 " + media.images + " / 转写 " + media.transcribed + " / ASR失败 " + media.asrFailed + " / 过期 " + (stats.byReason?.expired ?? 0) + " / 撤回清理 " + media.recalled);
+    parts.push("媒体 附件 " + media.attachments + " / 图片 " + media.images + " / 转写 " + media.transcribed + " / ASR失败 " + media.asrFailed + " / 过期 " + (stats.byReason?.expired ?? 0) + " / 撤回清理 " + media.recalled + " / 缓存 " + (media.cached ?? 0));
   }
   const tts = stats?.tts;
   if (tts) parts.push("TTS 请求 " + tts.requested + " / 成功 " + tts.synthesized + " / 失败 " + tts.failed + " / 无服务 " + tts.noService);
@@ -364,7 +365,8 @@ function scriptFor(status: HubStatus): string {
     "    maxFileBytes: Number($('media_maxFileBytes').value),",
     "    textFileMaxChars: Number($('media_textFileMaxChars').value),",
     "    maxAttachments: Number($('media_maxAttachments').value),",
-    "    ticketTtlSec: Number($('media_ticketTtlSec').value)",
+    "    ticketTtlSec: Number($('media_ticketTtlSec').value),",
+    "    maxVideoBytes: Number($('media_maxVideoBytes').value)",
     "  };",
     "  return { channels, accounts, media };",
     "}",
@@ -374,7 +376,7 @@ function scriptFor(status: HubStatus): string {
     "  const reasons = Object.entries(stats.byReason || {}).map(([k, v]) => k + ':' + v);",
     "  if (reasons.length) parts.push('丢弃原因 ' + reasons.join(' / '));",
     "  const media = stats.media;",
-    "  if (media) parts.push('媒体 附件 ' + (media.attachments || 0) + ' / 图片 ' + (media.images || 0) + ' / 转写 ' + (media.transcribed || 0) + ' / ASR失败 ' + (media.asrFailed || 0) + ' / 过期 ' + ((stats.byReason && stats.byReason.expired) || 0) + ' / 撤回清理 ' + (media.recalled || 0));",
+    "  if (media) parts.push('媒体 附件 ' + (media.attachments || 0) + ' / 图片 ' + (media.images || 0) + ' / 转写 ' + (media.transcribed || 0) + ' / ASR失败 ' + (media.asrFailed || 0) + ' / 过期 ' + ((stats.byReason && stats.byReason.expired) || 0) + ' / 撤回清理 ' + (media.recalled || 0) + ' / 缓存 ' + (media.cached || 0));",
     "  const tts = stats.tts;",
     "  if (tts) parts.push('TTS 请求 ' + (tts.requested || 0) + ' / 成功 ' + (tts.synthesized || 0) + ' / 失败 ' + (tts.failed || 0) + ' / 无服务 ' + (tts.noService || 0));",
     "  const image = stats.image;",

@@ -157,7 +157,7 @@ test("QQClient 连接、get_login_info 与群消息按父插件约定归一化�
   assert.equal(socket.closedWith, 1000);
 });
 
-const LIMITS = { image: 4 * 1024 * 1024, audio: 16 * 1024 * 1024, file: 1024 * 1024, video: 0, maxAttachments: 32 };
+const LIMITS = { image: 4 * 1024 * 1024, audio: 16 * 1024 * 1024, file: 1024 * 1024, video: 32 * 1024 * 1024, maxAttachments: 32 };
 
 async function openClient(h: ReturnType<typeof harness>) {
   await h.client.start();
@@ -197,14 +197,16 @@ test("QQClient 群聊未 @ 时 mentioned=false；图片在父插件 collect 回�
   h.client.stop();
 });
 
-test("QQClient 附件归一化：语音/文件/视频都交给父插件，视频不下载字节", async () => {
+test("QQClient 附件归一化：语音/文件/视频都交给父插件，视频在 limits.video 内下载字节", async () => {
   const fetched: string[] = [];
   const audioBytes = new TextEncoder().encode("RIFF-fake-wav");
   const fileBytes = new TextEncoder().encode("hello file");
+  const videoBytes = new TextEncoder().encode("fake-mp4");
   const fetchImpl = async (url: string) => {
     fetched.push(url);
     if (url.endsWith("v.wav")) return bytesResponse(audioBytes, 200, { "content-length": String(audioBytes.length) });
     if (url.endsWith("note.txt")) return bytesResponse(fileBytes, 200, { "content-length": String(fileBytes.length) });
+    if (url.endsWith("clip.mp4")) return bytesResponse(videoBytes, 200, { "content-length": String(videoBytes.length) });
     return new Response("not found", { status: 404 });
   };
   const h = harness({}, fetchImpl);
@@ -231,8 +233,13 @@ test("QQClient 附件归一化：语音/文件/视频都交给父插件，视频
   assert.equal(attachments[1].mime, "text/plain");
   assert.equal(attachments[1].filename, "note.txt");
   assert.equal(attachments[2].filename, "clip.mp4");
-  assert.equal(attachments[2].data, undefined);
-  assert.deepEqual(fetched.sort(), ["https://example.test/note.txt", "https://example.test/v.wav"], "视频不下载");
+  assert.equal(attachments[2].mime, "video/mp4");
+  assert.deepEqual(attachments[2].data, videoBytes);
+  assert.deepEqual(fetched.sort(), ["https://example.test/clip.mp4", "https://example.test/note.txt", "https://example.test/v.wav"]);
+  // video 上限为 0（或超过上限）时只传元数据、不下载
+  const noVideo = await h.delivered[0].options.collectAttachments({ ...LIMITS, video: 0 });
+  assert.equal(noVideo[2].kind, "video");
+  assert.equal(noVideo[2].data, undefined);
   h.client.stop();
 });
 

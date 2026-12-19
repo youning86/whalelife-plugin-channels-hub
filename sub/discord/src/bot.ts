@@ -438,7 +438,17 @@ export class DiscordClient {
     for (const item of media) {
       if (this.#signal.aborted || attachments.length >= max) break;
       if (item.kind === "video") {
-        attachments.push({ kind: "video", ...(item.filename ? { filename: item.filename } : {}), ...(item.mime ? { mime: item.mime } : {}), ...(item.size !== undefined ? { size: item.size } : {}) });
+        let data: Uint8Array | null = null;
+        if (limits.video > 0 && (item.size === undefined || item.size <= limits.video)) {
+          data = await fetchBinary(item.url, { signal: this.#signal, fetch: this.#fetch, maxBytes: limits.video, timeoutMs: 30000 });
+        }
+        attachments.push({
+          kind: "video",
+          ...(item.filename ? { filename: item.filename } : {}),
+          ...(item.mime ? { mime: item.mime } : {}),
+          ...(item.size !== undefined ? { size: item.size } : {}),
+          ...(data ? { data } : {}),
+        });
         continue;
       }
       const limit = item.kind === "image" ? limits.image : item.kind === "audio" ? limits.audio : limits.file;

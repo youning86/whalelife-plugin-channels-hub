@@ -346,7 +346,15 @@ export class TelegramClient {
     for (const item of media) {
       if (this.#signal.aborted || attachments.length >= max) break;
       if (item.kind === "video") {
-        attachments.push({ kind: "video", ...(item.filename ? { filename: item.filename } : {}), ...(item.mime ? { mime: item.mime } : {}), ...(item.size ? { size: item.size } : {}) });
+        let data: Uint8Array | null = null;
+        if (limits.video > 0 && !(item.size && item.size > limits.video)) data = await this.#downloadFile(item.fileId, limits.video);
+        attachments.push({
+          kind: "video",
+          ...(item.filename ? { filename: item.filename } : {}),
+          ...(item.mime ? { mime: item.mime } : {}),
+          ...(item.size ? { size: item.size } : {}),
+          ...(data ? { data } : {}),
+        });
         continue;
       }
       const limit = item.kind === "image" ? limits.image : item.kind === "audio" ? limits.audio : limits.file;

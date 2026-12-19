@@ -41,7 +41,7 @@ import {
   sanitizeSettings,
   type HubSettings,
 } from "./config.ts";
-import { processAttachments, type TranscribeFn } from "./media.ts";
+import { processAttachments, type CacheMediaFn, type ReadMediaFn, type TranscribeFn } from "./media.ts";
 import {
   MAX_HOST_TEXT,
   cleanIdentifier,
@@ -61,6 +61,10 @@ export type SynthesizeFn = (input: { text: string }) => Promise<{ mime?: string;
 export type HubMediaServices = {
   transcribe?: TranscribeFn;
   synthesize?: SynthesizeFn;
+  /** 「听说读写」omni 的「读」：处理文件/视频；失败由 processAttachments 捕获并回退缓存路径。 */
+  read?: ReadMediaFn;
+  /** 未处理媒体的本地缓存写入（data/media/）。 */
+  cache?: CacheMediaFn;
 };
 
 type Ticket = {
@@ -82,7 +86,7 @@ function mediaLimits(settings: HubSettings["media"]): { image: number; audio: nu
     image: IMAGE_LIMIT_BYTES,
     audio: AUDIO_LIMIT_BYTES,
     file: settings.maxFileBytes,
-    video: 0,
+    video: Math.max(64 * 1024, Math.min(64 * 1024 * 1024, Math.floor(Number(settings.maxVideoBytes) || 32 * 1024 * 1024))),
     maxAttachments: Math.max(1, Math.min(ATTACHMENT_LIMIT_COUNT, Math.floor(Number(settings.maxAttachments) || ATTACHMENT_LIMIT_COUNT))),
   };
 }
@@ -138,7 +142,7 @@ export class Hub {
     byReason: {} as Record<string, number>,
     media: {
       submitted: 0, attachments: 0, images: 0, audio: 0, transcribed: 0, asrFailed: 0, asrSkipped: 0,
-      videos: 0, files: 0, textFiles: 0, dropped: 0, recalled: 0,
+      videos: 0, files: 0, textFiles: 0, dropped: 0, recalled: 0, cached: 0,
     },
     tts: { requested: 0, synthesized: 0, failed: 0, noService: 0 },
     image: { converted: 0, pages: 0, failed: 0 },
@@ -460,6 +464,8 @@ export class Hub {
     const processed = await processAttachments(input.attachments, ticket.event.text, {
       settings: this.settings.media,
       transcribe: this.#media?.transcribe,
+      readMedia: this.#media?.read,
+      cacheMedia: this.#media?.cache,
       logger: this.#logger,
     });
     const media = this.#stats.media;
@@ -475,6 +481,7 @@ export class Hub {
     media.files += s.files;
     media.textFiles += s.textFiles;
     media.dropped += s.dropped;
+    media.cached += s.cached;
     if (!processed.text && processed.images.length === 0) {
       return this.#drop(ticket.event, "empty");
     }
@@ -522,11 +529,15 @@ export class Hub {
     const synthesize = this.#media?.synthesize;
     if (!synthesize) {
       this.#stats.tts.noService += 1;
-      return failedPlan({ text, ttsError: "未安装可用的 TTS 服务（zonos / voice）" });
+      return failedPlan({ text, ttsError: "未安装可用的 TTS 服务（omni / zonos / voice）" });
     }
     try {
       const audio = await synthesize({ text });
-      if (!audio || typeof audio.base64 !== "string" || !audio.base64) {
+      if (!audio) {
+        this.#stats.tts.noService += 1;
+        return failedPlan({ text, ttsError: "未安装可用的 TTS 服务（omni / zonos / voice）" });
+      }
+      if (typeof audio.base64 !== "string" || !audio.base64) {
         this.#stats.tts.failed += 1;
         return failedPlan({ text, ttsError: "TTS 服务未返回音频" });
       }

@@ -256,7 +256,7 @@ test("TelegramClient 出站：按 4000 切分、首段引用原消息、群聊�
   h.client.stop();
 });
 
-test("Telegram 附件归一化：语音/音频/文档/视频交给父插件，视频不下载字节", async () => {
+test("Telegram 附件归一化：语音/音频/文档/视频交给父插件，视频在 limits.video 内下载字节", async () => {
   const h = telegramHarness({}, { batches: [] });
   const base = { chat: { id: 42, type: "private" }, from: { id: 42, is_bot: false, first_name: "Alice" }, date: 1_700_000_000 };
   await h.client.handleUpdate({ update_id: 1, message: { ...base, message_id: 20, voice: { file_id: "v1", mime_type: "audio/ogg", file_name: "voice.ogg" } } });
@@ -267,7 +267,7 @@ test("Telegram 附件归一化：语音/音频/文档/视频交给父插件，�
     assert.equal(item.event.text, "", "平台占位/转写由父插件统一生成");
     assert.equal(item.event.hasMedia, true);
   }
-  const limits = { image: 4 * 1024 * 1024, audio: 16 * 1024 * 1024, file: 1024 * 1024, video: 0, maxAttachments: 32 };
+  const limits = { image: 4 * 1024 * 1024, audio: 16 * 1024 * 1024, file: 1024 * 1024, video: 32 * 1024 * 1024, maxAttachments: 32 };
   const voice = await h.delivered[0].options.collectAttachments(limits);
   assert.equal(voice[0].kind, "audio");
   assert.equal(voice[0].mime, "audio/ogg");
@@ -280,8 +280,8 @@ test("Telegram 附件归一化：语音/音频/文档/视频交给父插件，�
   const video = await h.delivered[2].options.collectAttachments(limits);
   assert.equal(video[0].kind, "video");
   assert.equal(video[0].filename, "clip.mp4");
-  assert.equal(video[0].data, undefined);
-  assert.equal(h.calls.some((call) => call.method === "getFile" && call.body?.file_id === "vid1"), false, "视频不调用 getFile 下载");
+  assert.ok(video[0].data instanceof Uint8Array && video[0].data.length > 0, "视频在 limits.video 内下载字节");
+  assert.equal(h.calls.some((call) => call.method === "getFile" && call.body?.file_id === "vid1"), true, "视频调用 getFile 下载");
   h.client.stop();
 });
 

@@ -33,7 +33,7 @@ test("父插件设置页注册在 /plugins/channels-hub/，包含四类渠道与
   assert.deepEqual(env.apis.map((api) => api.path).sort(), [BASE + "api/config", BASE + "api/status"]);
   const page = await callHandler(env.pages[0].handler, { method: "GET" });
   assert.equal(page.status, 200);
-  for (const label of ["消息渠道中心", "主插件媒体处理", "音频自动转文字", "读取文本类文件", "单轮最大附件数（1–32）", "媒体票据有效期（秒，10–600）", "语音回复（父插件 TTS）", "长回复转图片字数阈值（50–5000）", "启用超长回复转图片", "转图片时同时发送文字版", "QQ（OneBot 11）", "飞书", "Telegram", "Discord", "用户白名单", "群 / 频道黑名单", "管理员", "屏蔽关键词", "忽略前缀", "权限档位", "群聊只理会 @ 机器人的消息", "启用主动插话 Router（默认关闭）", "主动插话概率（1–100%）", "最少未 @ 消息间隔（0–100）", "同群冷却（秒，0–3600）", "同一发送者冷却（秒，0–3600）", "重连 0 次"]) {
+  for (const label of ["消息渠道中心", "主插件媒体处理", "音频自动转文字", "读取文本类文件", "单轮最大附件数（1–32）", "媒体票据有效期（秒，10–600）", "视频下载/处理上限（字节，64 KiB–64 MiB）", "语音回复（父插件 TTS）", "长回复转图片字数阈值（50–5000）", "启用超长回复转图片", "转图片时同时发送文字版", "QQ（OneBot 11）", "飞书", "Telegram", "Discord", "用户白名单", "群 / 频道黑名单", "管理员", "屏蔽关键词", "忽略前缀", "权限档位", "群聊只理会 @ 机器人的消息", "启用主动插话 Router（默认关闭）", "主动插话概率（1–100%）", "最少未 @ 消息间隔（0–100）", "同群冷却（秒，0–3600）", "同一发送者冷却（秒，0–3600）", "重连 0 次"]) {
     assert.ok(page.body.includes(label), "页面应包含：" + label);
   }
   assert.ok(page.body.includes("/plugins/channels-hub/"));
@@ -146,7 +146,7 @@ test("保存配置合并四个渠道的字段，收敛后落盘并广播策略�
         qq: { enabled: false, permission: "full", ttsMode: "voice_only", longReplyToImage: true, longReplyToImageThreshold: 180, longReplyToImageKeepText: true, direct: false, groupRequireMention: false, groupSession: "group", allowUsers: ["u1", "u1", "u2"], admins: ["admin"], blockedKeywords: ["广告"], ignoredPrefixes: ["#"], historyCount: 9, rateLimitMax: 3, activeInterjectEnabled: true, activeInterjectChance: 25, activeInterjectMinMessages: 8, activeInterjectCooldownSec: 45, activeInterjectUserCooldownSec: 300 },
         telegram: { permission: "off", allowGroups: ["-1001"] },
       },
-      media: { transcribeAudio: false, maxFileBytes: 2048, textFileMaxChars: 500, maxAttachments: 12, ticketTtlSec: 45 },
+      media: { transcribeAudio: false, maxFileBytes: 2048, textFileMaxChars: 500, maxAttachments: 12, ticketTtlSec: 45, maxVideoBytes: 10485760 },
     },
   });
   assert.equal(response.status, 200);
@@ -169,6 +169,7 @@ test("保存配置合并四个渠道的字段，收敛后落盘并广播策略�
   assert.equal(response.json.status.media.textFileMaxChars, 500);
   assert.equal(response.json.status.media.maxAttachments, 12);
   assert.equal(response.json.status.media.ticketTtlSec, 45);
+  assert.equal(response.json.status.media.maxVideoBytes, 10485760);
   assert.equal(response.json.status.policies.telegram.permission, "off");
   assert.deepEqual(response.json.status.policies.telegram.allowGroups, ["-1001"]);
   assert.equal(response.json.status.policies.discord.permission, "ask", "未提交的渠道保持原值");
@@ -181,6 +182,7 @@ test("保存配置合并四个渠道的字段，收敛后落盘并广播策略�
   assert.equal(persisted.channels.qq.activeInterjectEnabled, true);
   assert.equal(persisted.media.maxAttachments, 12);
   assert.equal(persisted.media.ticketTtlSec, 45);
+  assert.equal(persisted.media.maxVideoBytes, 10485760);
   assert.equal(persisted.channels.qq.activeInterjectChance, 25);
   assert.deepEqual(changed, [["qq", "feishu", "telegram", "discord"]]);
   // 再次提交只改一个字段，不应把上次的 admins 清空

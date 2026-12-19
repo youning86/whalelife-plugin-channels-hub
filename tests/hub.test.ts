@@ -352,11 +352,18 @@ test("reportAdapter 更新连接总览，非法渠道/账号拒绝；status 返�
   assert.equal((await hub.status()).adapters[0].state, "online");
 });
 
-test("媒体消息两阶段：ingest 返回 collect，submit 后父插件统一 ASR/图片/占位并进入历史", async () => {
+test("媒体消息两阶段：ingest 返回 collect，submit 后父插件统一 ASR/图片/omni 文件视频处理并进入历史", async () => {
   const transcribed: any[] = [];
+  const readCalls: any[] = [];
   const hub = new Hub({
     settings: settingsWith(), now: () => NOW,
-    media: { transcribe: async (input) => { transcribed.push(input); return "语音里的内容"; } },
+    media: {
+      transcribe: async (input) => { transcribed.push(input); return "语音里的内容"; },
+      read: async (input) => {
+        readCalls.push(input);
+        return { text: input.kind === "video" ? "视频处理结果" : "文件正文" };
+      },
+    },
   });
   const collected = await hub.ingest(event({ kind: "group", conversationId: "g", senderId: "u1", messageId: "a1", text: "大家好" }));
   assert.equal(collected.action, "drop");
@@ -366,13 +373,14 @@ test("媒体消息两阶段：ingest 返回 collect，submit 后父插件统一 
   assert.equal(pending.limits.image, 4 * 1024 * 1024);
   assert.equal(pending.limits.audio, 16 * 1024 * 1024);
   assert.equal(pending.limits.file, DEFAULT_MEDIA.maxFileBytes);
+  assert.equal(pending.limits.video, DEFAULT_MEDIA.maxVideoBytes);
   assert.equal((await hub.status()).stats.dispatched, 0, "collect 阶段还不算 dispatched");
   const done = await hub.submit({
     ticket: pending.ticket,
     attachments: [
       { kind: "image", data: PNG_1X1 },
       { kind: "audio", mime: "audio/ogg", filename: "voice.ogg", data: new TextEncoder().encode("OggS-fake") },
-      { kind: "video", filename: "clip.mp4" },
+      { kind: "video", filename: "clip.mp4", mime: "video/mp4", data: new TextEncoder().encode("fake-video") },
       { kind: "file", filename: "note.txt", data: new TextEncoder().encode("文件正文") },
     ],
   });
@@ -382,11 +390,16 @@ test("媒体消息两阶段：ingest 返回 collect，submit 后父插件统一 
   assert.equal(done.images?.[0].mimeType, "image/png");
   assert.equal(transcribed.length, 1);
   assert.equal(transcribed[0].mime, "audio/ogg");
+  assert.equal(readCalls.length, 2);
+  assert.equal(readCalls[0].filename, "clip.mp4");
+  assert.equal(readCalls[0].kind, "video");
+  assert.equal(readCalls[1].filename, "note.txt");
+  assert.equal(readCalls[1].kind, undefined);
   assert.match(done.message.text, /^【群聊最近 1 条/);
   assert.match(done.message.text, /大家好/);
   assert.match(done.message.text, /\[语音\] 语音里的内容/);
-  assert.match(done.message.text, /\[视频\]/);
-  assert.match(done.message.text, /【外部文件：note.txt】\n文件正文\n【外部文件结束】/);
+  assert.match(done.message.text, /【视频：clip\.mp4 · 听说读写处理】\n视频处理结果\n【视频结束】/);
+  assert.match(done.message.text, /【文件：note\.txt · 听说读写处理】\n文件正文\n【文件结束】/);
   assert.equal(done.historyApplied, true);
   const status = await hub.status();
   assert.equal(status.stats.dispatched, 1);
@@ -395,6 +408,39 @@ test("媒体消息两阶段：ingest 返回 collect，submit 后父插件统一 
   const again = await hub.submit({ ticket: pending.ticket, attachments: [] });
   assert.equal(again.action, "drop");
   if (again.action === "drop") assert.equal(again.reason, "expired");
+});
+
+test("媒体回退缓存：omni 处理失败/缺失时由父插件缓存原文件并在正文写入路径与说明，累计 cached 统计", async () => {
+  const cached: any[] = [];
+  const hub = new Hub({
+    settings: settingsWith(), now: () => NOW,
+    media: {
+      read: async () => { throw new Error("omni 处理失败"); },
+      cache: async (input) => { cached.push(input); return { path: "/cache/" + input.filename }; },
+    },
+  });
+  const pending = await hub.ingest(event({ messageId: "fallback-1", text: "看附件", hasMedia: true }));
+  assert.equal(pending.action, "collect");
+  if (pending.action !== "collect") return;
+  const done = await hub.submit({
+    ticket: pending.ticket,
+    attachments: [
+      { kind: "file", filename: "报告.pdf", mime: "application/pdf", data: new TextEncoder().encode("%PDF-fake") },
+      { kind: "video", filename: "clip.mp4", mime: "video/mp4", data: new TextEncoder().encode("mp4-fake") },
+    ],
+  });
+  assert.equal(done.action, "dispatch");
+  if (done.action !== "dispatch") return;
+  assert.match(done.message.text, /【未处理文件已缓存：报告\.pdf】/);
+  assert.match(done.message.text, /路径：\/cache\/报告\.pdf/);
+  assert.match(done.message.text, /调用「听说读写」插件处理文件失败：omni 处理失败/);
+  assert.match(done.message.text, /【未处理视频已缓存：clip\.mp4】/);
+  assert.match(done.message.text, /路径：\/cache\/clip\.mp4/);
+  assert.equal(cached.length, 2);
+  const status = await hub.status();
+  assert.equal(status.stats.media.cached, 2);
+  assert.equal(status.stats.media.files, 1);
+  assert.equal(status.stats.media.videos, 1);
 });
 
 test("媒体票据：重复入站在 collect 后直接 duplicate，过期票据 submit 返回 expired 并计数", async () => {

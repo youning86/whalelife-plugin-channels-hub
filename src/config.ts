@@ -32,6 +32,7 @@ export const DEFAULT_MEDIA: HubMediaSettings = {
   textFileMaxChars: 8000,
   maxAttachments: 32,
   ticketTtlSec: 120,
+  maxVideoBytes: 32 * 1024 * 1024,
 };
 
 export const DEFAULT_POLICY: ChannelPolicy = {
@@ -222,6 +223,7 @@ export function sanitizeMedia(raw: unknown, fallback: HubMediaSettings = DEFAULT
     textFileMaxChars: whole(source.textFileMaxChars, fallback.textFileMaxChars, 100, 12000),
     maxAttachments: whole(source.maxAttachments, fallback.maxAttachments, 1, 32),
     ticketTtlSec: whole(source.ticketTtlSec, fallback.ticketTtlSec, 10, 600),
+    maxVideoBytes: whole(source.maxVideoBytes, fallback.maxVideoBytes, 64 * 1024, 64 * 1024 * 1024),
   };
 }
 

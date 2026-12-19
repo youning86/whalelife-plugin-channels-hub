@@ -289,12 +289,14 @@ export class QQClient {
         ...(data ? { data } : {}),
       });
     }
-    // 视频：当前父插件只做占位处理，不下发视频字节。
+    // 视频：在 maxVideoBytes 内下载原始字节，交给父插件尝试用「听说读写」处理或缓存路径。
     for (const ref of incoming.videos) {
-      if (attachments.length >= max) break;
+      if (this.#signal.aborted || attachments.length >= max) break;
       const filename = fileNameOf(ref.file) || fileNameOf(ref.url);
       const mime = guessMime(filename);
-      push({ kind: "video", ...(mime.startsWith("video/") ? { mime } : {}), ...(filename ? { filename } : {}) });
+      let data: Uint8Array | null = null;
+      if (limits.video > 0) data = await this.#refBytes(ref, "file", limits.video);
+      push({ kind: "video", ...(mime.startsWith("video/") ? { mime } : {}), ...(filename ? { filename } : {}), ...(data ? { data } : {}) });
     }
     // 图片：只有真正通过魔数校验的才作为附件；最多 16 张。
     let imageCount = 0;

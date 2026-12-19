@@ -4,10 +4,10 @@
  */
 /**
  * 父插件统一媒体处理：
- *   - 图片：校验 PNG/JPEG/WebP、单张 ≤ 4 MiB、单轮 ≤ 16 张，交给宿主多模态；
- *   - 音频：调 ASR（zonos 等语音插件的 transcribe）转成文字，失败/未装时保留 [语音] 占位；
- *   - 文本类文件：解码后作为带边界的外部资料进入正文；其它文件/超限文件只留占位；
- *   - 视频：当前只留 [视频] 占位（后续可在此接抽帧/字幕等工具）。
+ *   - 图片：校验 PNG/JPEG/WebP、单张 ≤ 4 MiB、单轮 ≤ 16 张，交给宿主多模态；无效/不支持的图片缓存为本地路径；
+ *   - 音频：优先调「听说读写」omni 的 ASR（失败/未装再退 zonos）转成文字；仍无法处理时缓存音频文件并把路径与说明交给模型；
+ *   - 文件：优先交给「听说读写」omni.read（PDF/文本/图片/视频等）抽取内容；未装或失败时缓存原文件并把路径与说明交给模型；
+ *   - 视频：子插件按 maxVideoBytes 下载字节后交给 omni.read（抽帧/音频转写）；未装或失败时缓存视频并把路径与说明交给模型。
  * 子插件不解释媒体，只把平台原始附件交给这里。
  */
 import type { HubMediaSettings, HubAttachment, HubImage } from "../shared/contract.ts";
@@ -16,11 +16,20 @@ import { truncateText } from "../shared/text.ts";
 
 export type TranscribeFn = (input: { base64: string; mime?: string; filename?: string }) => Promise<string | null>;
 
+/** 「听说读写」（omni）读能力：返回抽取/理解后的文本。 */
+export type ReadMediaResult = { text?: string; kind?: string; notes?: string[]; audioError?: string; truncated?: boolean };
+export type ReadMediaFn = (input: { base64: string; mime?: string; filename?: string; kind?: "video" }) => Promise<ReadMediaResult | null>;
+
+/** 缓存原始媒体文件：返回可交给模型的本地绝对路径。 */
+export type CacheMediaFn = (input: { bytes: Uint8Array; filename?: string; mime?: string }) => Promise<{ path: string }>;
+
 export type MediaLogger = { info(message: string, detail?: unknown): void; warn(message: string, detail?: unknown): void };
 
 export type MediaProcessingContext = {
   settings: HubMediaSettings;
   transcribe?: TranscribeFn;
+  readMedia?: ReadMediaFn;
+  cacheMedia?: CacheMediaFn;
   logger?: MediaLogger;
 };
 
@@ -38,6 +47,7 @@ export type ProcessedAttachments = {
     files: number;
     textFiles: number;
     dropped: number;
+    cached: number;
   };
 };
 
@@ -100,6 +110,48 @@ function cleanTranscription(value: unknown): string {
   return truncateText(value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim(), 12000);
 }
 
+function cleanReason(value: unknown): string {
+  const text = String(value ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  return truncateText(text, 220) || "处理失败";
+}
+
+function mediaLabel(kind: "audio" | "file" | "video" | "image"): string {
+  return kind === "audio" ? "音频" : kind === "file" ? "文件" : kind === "video" ? "视频" : "图片";
+}
+
+/**
+ * omni 不可用/处理失败时的统一回退：把原始字节写入缓存目录，返回给模型的路径与说明块。
+ * 缓存不可用或写入失败时返回空字符串，由调用方退化回原有占位词。
+ */
+async function cacheFallback(
+  context: MediaProcessingContext,
+  stats: ProcessedAttachments["stats"],
+  kind: "audio" | "file" | "video" | "image",
+  filename: string,
+  mime: string | undefined,
+  data: Uint8Array,
+  reason: string,
+): Promise<string> {
+  if (!context.cacheMedia) return "";
+  try {
+    const saved = await context.cacheMedia({ bytes: data, filename, ...(mime ? { mime } : {}) });
+    if (!saved || typeof saved.path !== "string" || !saved.path) return "";
+    stats.cached += 1;
+    const label = mediaLabel(kind);
+    const type = [mime && mime !== "application/octet-stream" ? mime : "", data.length + " 字节"].filter(Boolean).join("，");
+    return [
+      "【未处理" + label + "已缓存：" + filename + "】",
+      "类型：" + label + "（" + type + "）",
+      "路径：" + saved.path,
+      "说明：" + cleanReason(reason) + "。原始" + label + "已缓存到上述路径；模型可按需告知用户该缓存路径，或使用可访问该路径的文件工具查看。",
+      "【缓存媒体结束】",
+    ].join("\n");
+  } catch (error: any) {
+    context.logger?.warn("缓存媒体文件失败，保留占位", { kind, filename, error: String(error?.message ?? error).slice(0, 200) });
+    return "";
+  }
+}
+
 export async function processAttachments(
   attachments: unknown,
   baseText: string,
@@ -109,7 +161,7 @@ export async function processAttachments(
   const list: HubAttachment[] = Array.isArray(attachments) ? attachments.slice(0, maxAttachments) as HubAttachment[] : [];
   const parts: string[] = [];
   const images: HubImage[] = [];
-  const stats = { attachments: 0, images: 0, audio: 0, transcribed: 0, asrFailed: 0, asrSkipped: 0, videos: 0, files: 0, textFiles: 0, dropped: 0 };
+  const stats = { attachments: 0, images: 0, audio: 0, transcribed: 0, asrFailed: 0, asrSkipped: 0, videos: 0, files: 0, textFiles: 0, dropped: 0, cached: 0 };
   const initial = String(baseText ?? "").trim();
   if (initial) parts.push(initial);
 
@@ -123,10 +175,17 @@ export async function processAttachments(
     }
     if (kind === "image") {
       const data = raw.data;
-      if (!(data instanceof Uint8Array)) { stats.dropped += 1; continue; }
+      if (!(data instanceof Uint8Array) || data.length === 0) { stats.dropped += 1; continue; }
       if (images.length >= IMAGE_LIMIT_COUNT) { stats.dropped += 1; continue; }
       const image = toHubImage(data, IMAGE_LIMIT_BYTES);
-      if (!image) { stats.dropped += 1; continue; }
+      if (!image) {
+        stats.dropped += 1;
+        const name = sanitizeFilename(raw.filename ?? "image.bin");
+        const mime = typeof raw.mime === "string" && raw.mime.trim() ? raw.mime.trim().slice(0, 80) : guessMime(name);
+        const block = await cacheFallback(context, stats, "image", name, mime, data, "图片格式不受支持（仅 PNG/JPEG/WebP 且单张 ≤ 4 MiB）或图片内容无效");
+        if (block) parts.push(block);
+        continue;
+      }
       images.push(image);
       stats.images += 1;
       continue;
@@ -134,42 +193,82 @@ export async function processAttachments(
     if (kind === "audio") {
       stats.audio += 1;
       const data = raw.data;
+      const filename = typeof raw.filename === "string" && raw.filename.trim() ? sanitizeFilename(raw.filename) : "voice.bin";
+      const mime = typeof raw.mime === "string" && raw.mime.trim() ? raw.mime.trim().slice(0, 80) : (filename !== "voice.bin" ? guessMime(filename) : undefined);
       if (!(data instanceof Uint8Array) || data.length === 0 || data.length > AUDIO_LIMIT_BYTES) {
         stats.asrSkipped += 1;
         parts.push("[语音]");
         continue;
       }
-      if (!context.settings.transcribeAudio || !context.transcribe) {
+      if (!context.settings.transcribeAudio) {
         stats.asrSkipped += 1;
         parts.push("[语音]");
         continue;
       }
-      const filename = typeof raw.filename === "string" && raw.filename.trim() ? sanitizeFilename(raw.filename) : undefined;
-      const mime = typeof raw.mime === "string" && raw.mime.trim() ? raw.mime.trim().slice(0, 80) : (filename ? guessMime(filename) : undefined);
-      try {
-        const result = await context.transcribe({
-          base64: Buffer.from(data).toString("base64"),
-          ...(mime && mime !== "application/octet-stream" ? { mime } : {}),
-          ...(filename ? { filename } : {}),
-        });
-        const text = cleanTranscription(result);
-        if (text) {
-          stats.transcribed += 1;
-          parts.push("[语音] " + text);
-        } else {
+      let failure = "";
+      if (!context.transcribe) {
+        stats.asrSkipped += 1;
+        failure = "未安装或未启用「听说读写」（omni）插件的「听」或其它 ASR 服务";
+      } else {
+        try {
+          const result = await context.transcribe({
+            base64: Buffer.from(data).toString("base64"),
+            ...(mime && mime !== "application/octet-stream" ? { mime } : {}),
+            ...(filename !== "voice.bin" ? { filename } : {}),
+          });
+          const text = cleanTranscription(result);
+          if (text) {
+            stats.transcribed += 1;
+            parts.push("[语音] " + text);
+            continue;
+          }
           stats.asrFailed += 1;
-          parts.push("[语音]");
+          failure = "语音转写未成功（未安装或未启用「听说读写」omni / ASR 服务，或转写返回为空）";
+        } catch (error: any) {
+          stats.asrFailed += 1;
+          failure = "语音转写失败：" + String(error?.message ?? error).slice(0, 200);
+          context.logger?.warn("父插件 ASR 转写失败，尝试缓存音频文件", { error: String(error?.message ?? error).slice(0, 200) });
         }
-      } catch (error: any) {
-        stats.asrFailed += 1;
-        context.logger?.warn("父插件 ASR 转写失败，保留语音占位", { error: String(error?.message ?? error).slice(0, 200) });
-        parts.push("[语音]");
       }
+      const block = await cacheFallback(context, stats, "audio", filename, mime, data, failure);
+      parts.push(block || "[语音]");
       continue;
     }
     if (kind === "video") {
       stats.videos += 1;
-      parts.push("[视频]");
+      const name = sanitizeFilename(raw.filename ?? "video.mp4");
+      const data = raw.data;
+      const mime = typeof raw.mime === "string" && raw.mime.trim() ? raw.mime.trim().slice(0, 80) : guessMime(name);
+      const placeholder = raw.filename && name !== "文件" ? "[视频：" + name + "]" : "[视频]";
+      if (!(data instanceof Uint8Array) || data.length === 0 || data.length > context.settings.maxVideoBytes) {
+        parts.push(placeholder);
+        continue;
+      }
+      let failure = "";
+      if (!context.readMedia) {
+        failure = "未安装或未启用「听说读写」（omni）插件的「读」";
+      } else {
+        try {
+          const result = await context.readMedia({
+            base64: Buffer.from(data).toString("base64"),
+            mime,
+            filename: name,
+            kind: "video",
+          });
+          const text = typeof result?.text === "string" ? result.text.trim() : "";
+          if (text) {
+            const extra = result?.audioError ? "\n（音频转写未完成：" + cleanReason(result.audioError) + "）" : "";
+            parts.push("【视频：" + name + " · 听说读写处理】\n" + truncateText(text, 30000) + extra + "\n【视频结束】");
+            continue;
+          }
+          failure = "「听说读写」插件没有返回视频内容";
+        } catch (error: any) {
+          failure = "调用「听说读写」插件处理视频失败：" + String(error?.message ?? error).slice(0, 200);
+          context.logger?.warn("视频交给听说读写处理失败，尝试缓存视频文件", { error: String(error?.message ?? error).slice(0, 200) });
+        }
+      }
+      const block = await cacheFallback(context, stats, "video", name, mime, data, failure);
+      parts.push(block || placeholder);
       continue;
     }
     if (kind === "file") {
@@ -179,23 +278,38 @@ export async function processAttachments(
       const declaredSize = Number.isFinite(Number(raw.size)) ? Number(raw.size) : undefined;
       const tooLarge = (data instanceof Uint8Array && data.length > context.settings.maxFileBytes) ||
         (declaredSize !== undefined && declaredSize > context.settings.maxFileBytes);
+      const mime = typeof raw.mime === "string" && raw.mime.trim() ? raw.mime.trim().slice(0, 80) : guessMime(name);
       if (!(data instanceof Uint8Array) || data.length === 0 || tooLarge) {
         parts.push("[文件：" + name + "]");
         continue;
       }
-      const mime = typeof raw.mime === "string" ? raw.mime : guessMime(name);
-      if (!context.settings.readTextFiles || !isTextLikeFile(name, mime)) {
-        parts.push("[文件：" + name + "]");
-        continue;
+      let failure = "";
+      if (isTextLikeFile(name, mime) && !context.settings.readTextFiles) {
+        failure = "文本文件读取已在媒体设置中关闭";
+      } else if (!context.readMedia) {
+        failure = "未安装或未启用「听说读写」（omni）插件的「读」";
+      } else {
+        try {
+          const result = await context.readMedia({
+            base64: Buffer.from(data).toString("base64"),
+            ...(mime && mime !== "application/octet-stream" ? { mime } : {}),
+            filename: name,
+          });
+          const text = typeof result?.text === "string" ? result.text.trim() : "";
+          if (text) {
+            stats.textFiles += 1;
+            const suffix = result?.truncated ? "\n…[内容过长，已截断]" : "";
+            parts.push("【文件：" + name + " · 听说读写处理】\n" + truncateText(text, 30000) + suffix + "\n【文件结束】");
+            continue;
+          }
+          failure = "「听说读写」插件没有返回文件文本";
+        } catch (error: any) {
+          failure = "调用「听说读写」插件处理文件失败：" + String(error?.message ?? error).slice(0, 200);
+          context.logger?.warn("文件交给听说读写处理失败，尝试缓存文件", { error: String(error?.message ?? error).slice(0, 200) });
+        }
       }
-      const decoded = decodeTextBytes(data, context.settings.textFileMaxChars);
-      if (decoded === null) {
-        parts.push("[文件：" + name + "]");
-        continue;
-      }
-      stats.textFiles += 1;
-      const body = decoded.trim();
-      parts.push("【外部文件：" + name + "】\n" + (body || "（空文件）") + "\n【外部文件结束】");
+      const block = await cacheFallback(context, stats, "file", name, mime, data, failure);
+      parts.push(block || "[文件：" + name + "]");
       continue;
     }
     stats.dropped += 1;

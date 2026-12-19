@@ -125,11 +125,11 @@ export function fakeHub(overrides: Partial<ChannelPolicy> = {}): FakeHub {
     tickets: new Map<string, any>(),
     statusValue: {
       policies: {}, accountPolicies: {}, knownAccounts: { qq: [], feishu: [], telegram: [], discord: [] },
-      media: { transcribeAudio: true, readTextFiles: true, maxFileBytes: 1048576, textFileMaxChars: 8000, maxAttachments: 32, ticketTtlSec: 120 },
+      media: { transcribeAudio: true, readTextFiles: true, maxFileBytes: 1048576, textFileMaxChars: 8000, maxAttachments: 32, ticketTtlSec: 120, maxVideoBytes: 33554432 },
       adapters: [],
       stats: {
         total: 0, dispatched: 0, dropped: 0, byReason: {},
-        media: { submitted: 0, attachments: 0, images: 0, audio: 0, transcribed: 0, asrFailed: 0, asrSkipped: 0, videos: 0, files: 0, textFiles: 0, dropped: 0, recalled: 0 },
+        media: { submitted: 0, attachments: 0, images: 0, audio: 0, transcribed: 0, asrFailed: 0, asrSkipped: 0, videos: 0, files: 0, textFiles: 0, dropped: 0, recalled: 0, cached: 0 },
         tts: { requested: 0, synthesized: 0, failed: 0, noService: 0 },
         image: { converted: 0, pages: 0, failed: 0 },
         reconnects: {},
@@ -159,7 +159,7 @@ export function fakeHub(overrides: Partial<ChannelPolicy> = {}): FakeHub {
         hub.tickets.set(ticket, event);
         return {
           action: "collect", channel: event.channel, account: event.account, ticket,
-          limits: { image: 4 * 1024 * 1024, audio: 16 * 1024 * 1024, file: 1048576, video: 0, maxAttachments: 32 },
+          limits: { image: 4 * 1024 * 1024, audio: 16 * 1024 * 1024, file: 1048576, video: 32 * 1024 * 1024, maxAttachments: 32 },
         };
       }
       const peer = (event.kind === "direct" ? "direct:" : "group:") + event.conversationId;

@@ -662,7 +662,12 @@ export class FeishuClient {
       if (this.#signal.aborted || attachments.length >= max) break;
       const filename = item.filename;
       if (item.kind === "video") {
-        attachments.push({ kind: "video", ...(filename ? { filename } : {}) });
+        let data: Uint8Array | null = null;
+        if (limits.video > 0 && item.key) {
+          try { data = await this.#downloadBytes(messageId, item.key, "file", limits.video); }
+          catch (error: any) { this.#logger.warn("下载飞书视频失败：" + safeError(error, this.settings.appSecret)); }
+        }
+        attachments.push({ kind: "video", ...(filename ? { filename } : {}), ...(data ? { data } : {}) });
         continue;
       }
       const limit = item.kind === "image" ? limits.image : item.kind === "audio" ? limits.audio : limits.file;
