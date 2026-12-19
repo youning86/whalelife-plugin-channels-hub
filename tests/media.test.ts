@@ -55,6 +55,34 @@ test("图片附件：只保留合法 PNG/JPEG/WebP，单张 ≤4 MiB、最多 16
   assert.ok(result.stats.dropped >= 4);
 });
 
+test("合法入站图片：图片仍作为附件交给宿主，同时把原图缓存到 data/media 并在正文给出缓存路径；超过缓存单文件上限时不保存", async () => {
+  const cached: any[] = [];
+  const cacheMedia = async (input: any) => { cached.push(input); return { path: "/cache/" + input.filename }; };
+  const result = await processAttachments([
+    { kind: "image", filename: "少女.png", mime: "image/png", data: PNG_1X1 },
+    { kind: "image", data: PNG_1X1 },
+  ], "看图", { settings: { ...DEFAULT_MEDIA }, cacheMedia });
+  assert.equal(result.images.length, 2);
+  assert.equal(result.stats.images, 2);
+  assert.equal(result.stats.cached, 2);
+  assert.equal(cached.length, 2);
+  assert.equal(cached[0].filename, "少女.png");
+  assert.equal(cached[0].mime, "image/png");
+  assert.deepEqual(cached[0].bytes, PNG_1X1);
+  assert.equal(cached[1].filename, "image.png");
+  assert.match(result.text, /^看图\n【图片已缓存：少女\.png】\n类型：图片（image\/png，\d+ 字节）\n路径：\/cache\/少女\.png\n说明：图片已作为本条消息的图片附件提供给模型，并已缓存原图。原始图片已缓存到上述路径；模型可直接使用该绝对路径保存、转发或复用原图。\n【缓存媒体结束】/);
+  assert.match(result.text, /【图片已缓存：image\.png】[\s\S]*路径：\/cache\/image\.png/);
+
+  // 图片仍交给宿主多模态；超过 cacheMaxFileBytes 时不写入缓存也不附路径块
+  const skipped = await processAttachments([
+    { kind: "image", filename: "big.png", mime: "image/png", data: PNG_1X1 },
+  ], "", { settings: { ...DEFAULT_MEDIA, cacheMaxFileBytes: 8 }, cacheMedia, logger: { info() {}, warn() {} } });
+  assert.equal(skipped.images.length, 1);
+  assert.equal(skipped.text, "");
+  assert.equal(skipped.stats.cached, 0);
+  assert.equal(cached.length, 2, "超限图片不调用缓存写入");
+});
+
 test("音频附件：omni/ASR 转写为【语音转写】文本；无字节/关闭保留 [语音] 占位；无服务或失败且有缓存时返回缓存路径与说明", async () => {
   const calls: any[] = [];
   const audio = enc("RIFFfake-audio");

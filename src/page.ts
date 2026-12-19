@@ -273,7 +273,7 @@ function recentRows(recent: any): string {
 
 function mediaSettings(media: Hub["settings"]["media"]): string {
   return [
-    "<p class=\"hint\">子插件把文本、图片、音频、文件、视频等原始附件交给父插件，由父插件统一处理：图片校验后交宿主；音频交 ASR 转文字；txt/md 等文本类文件只缓存原始文件并把路径交给模型按需读取；视频交给 omni 抽帧/转写。</p>",
+    "<p class=\"hint\">子插件把文本、图片、音频、文件、视频等原始附件交给父插件，由父插件统一处理：图片校验后交宿主并把原图缓存路径交给模型；音频交 ASR 转文字；txt/md 等文本类文件只缓存原始文件并把路径交给模型按需读取；视频交给 omni 抽帧/转写。</p>",
     "<div class=\"row\">",
     "<label class=\"inline\"><input id=\"media_transcribeAudio\" name=\"media.transcribeAudio\" type=\"checkbox\"", media.transcribeAudio ? " checked" : "", "> 音频自动转文字（通过听说读写 omni）</label>",
     "<label class=\"inline\"><input id=\"media_readTextFiles\" name=\"media.readTextFiles\" type=\"checkbox\"", media.readTextFiles ? " checked" : "", "> 文本类文件只缓存原始文件并返回路径（由模型按需读取）</label>",

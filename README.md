@@ -10,7 +10,7 @@
   - **统一引用上下文**：子插件识别回复/引用 Bot 或开头称呼 Bot 名称并归一为 `mentioned: true`，把可选的 `quote`/`replyTo` 交给父插件；父插件清洗引用正文并以 `[引用内容（背景资料）：…]` 前缀注入上下文；
   - **可观测性**：按原因统计丢弃（`not_mentioned`、黑白名单、关键词、限频、过期、撤回等），并单独累计媒体/ASR 失败、TTS 成功/失败/无服务、适配器重连次数；
   - **统一媒体处理（优先调用「听说读写」omni 插件）**：子插件只把文本、图片、音频、文件、视频等原始附件交上来；
-    - 图片校验 PNG/JPEG/WebP 后交宿主多模态；无效/不支持的图片缓存为本地路径；
+    - 图片校验 PNG/JPEG/WebP 后交宿主多模态，同时把原图缓存到 `data/media/`（默认保留 7 天、受 `cacheMaxFileBytes` 限制）并在正文写入【图片已缓存】路径块，便于 Agent 之后保存/转发到持久资产库；无效/不支持的图片同样缓存为本地路径；
     - **音频**交给 omni「听」转写（由 omni 负责远程多风格 ASR、SILK 解码、ffmpeg 转码）；omni 缺失或调用失败时缓存音频文件并把路径与说明交给模型（不再兼容旧的 zonos 插件）；
     - **txt/md 等文本类文件**不展开正文、不交给 omni.read：把原始文件缓存到 `data/media/`，只把缓存路径和说明交给模型，由模型决定是否按需读取（如 `omni_read` 等文件工具）；
     - **非文本文件与视频**优先交给 omni「读」：`omni.read` 处理 PDF/图片/视频抽帧与音轨转写；视频按 `maxVideoBytes` 下载；
@@ -73,6 +73,7 @@
   ▼
 父插件 channels-hub 服务 submit(ticket, attachments)
   ├─ 图片：校验 PNG/JPEG/WebP（魔数）≤ 4 MiB、最多 16 张 → 交给宿主多模态；
+  │        合法图片同时缓存原图到 data/media/（7 天 TTL / cacheMaxFileBytes 上限）→ 正文写入【图片已缓存：名字】+路径；
   │        无效/不支持的图片 → 缓存原图到 data/media/，正文写入路径与说明
   ├─ 音频：调用 omni.transcribe（听说读写「听」）→ 转写成功追加 "【语音转写】文字"；
   │        omni 缺失或调用失败 → 缓存音频到 data/media/，正文写入路径与说明；
@@ -349,7 +350,7 @@ whalelife-plugin-channels-hub/
 - **撤回清理**（`HubApi.revoke`）：平台撤回/删除事件通知父插件，清理同渠道账号下该消息的**待提交媒体票据**（按 `drop(recalled)` 计入 `byReason.recalled` 与 `media.recalled`）并从群历史环移除对应条目；已经派发给宿主的消息无法撤回。支持渠道：QQ（OneBot `group_recall`/`friend_recall` notice）、飞书（`im.message.recalled_v1` 事件）、Discord（`MESSAGE_DELETE` / `MESSAGE_DELETE_BULK` Gateway 事件）。Telegram Bot API 不推送消息撤回事件，当前不做撤回清理。
 - **统计总览**（`hub.status().stats`）：
   - `byReason`：按原因累计丢弃/观察数，如 `not_mentioned`、`user_denied`/`group_denied`、`user_not_allowed`/`group_not_allowed`、`blocked_keyword`、`ignored_prefix`、`rate_limited`、`expired`、`recalled`、`duplicate`、`empty` 等；
-  - `media`：`submitted`、`attachments`、`images`、`audio`、`transcribed`、`asrFailed`、`asrSkipped`、`videos`、`files`、`textFiles`、`dropped`、`recalled`、`cached`（未处理媒体缓存为路径的次数）；
+  - `media`：`submitted`、`attachments`、`images`、`audio`、`transcribed`、`asrFailed`、`asrSkipped`、`videos`、`files`、`textFiles`、`dropped`、`recalled`、`cached`（图片/文本/未处理媒体落盘缓存为路径的次数）；
   - `tts`：`requested`、`synthesized`、`failed`、`noService`；
   - `image`：`converted`（成功转图片的回复数）、`pages`（生成页数）、`failed`（渲染失败回退次数）；
   - `reconnects`：按 `<channel>:<account>` 统计进入 `reconnecting` 状态的次数；
@@ -358,7 +359,14 @@ whalelife-plugin-channels-hub/
 
 父插件媒体处理细节（`src/media.ts` + `src/media-cache.ts`）：
 
-- **图片**：只接受 PNG/JPEG/WebP（按魔数嗅探），单张 ≤ 4 MiB，单轮最多 16 张；图片作为多模态输入交给宿主。没有可用图片且正文为空时按空消息丢弃；无效/不支持的图片在有缓存能力时落盘并在正文给出缓存路径与说明。
+- **图片**：只接受 PNG/JPEG/WebP（按魔数嗅探），单张 ≤ 4 MiB，单轮最多 16 张；图片作为多模态输入交给宿主，同时把原图缓存到 `data/media/` 并在正文写入路径块，便于模型/Agent 在本轮或后续按路径保存、转发或复用（默认保留 7 天，受 `cacheMaxFileBytes` 限制；超限不写缓存但图片仍正常交给宿主）。没有可用图片且正文为空时按空消息丢弃；无效/不支持的图片在有缓存能力时落盘并在正文给出缓存路径与说明：
+  ```text
+  【图片已缓存：photo.png】
+  类型：图片（image/png，12345 字节）
+  路径：/app/plugins/channels-hub/data/media/20261219-....-photo.png
+  说明：图片已作为本条消息的图片附件提供给模型，并已缓存原图。原始图片已缓存到上述路径；模型可直接使用该绝对路径保存、转发或复用原图。
+  【缓存媒体结束】
+  ```
 - **音频**：调用 omni 的「听」（`omni.transcribe({ base64, mime?, filename? })`，由 omni 负责远程 ASR、SILK 解码、ffmpeg 转码），转写成功追加为 `【语音转写】文字`（区别于失败占位 `[语音]`，避免模型把成功转写误判成没收到音频）；omni 失败/未装时把原始音频缓存到 `data/media/`，正文写入：
   ```text
   【未处理音频已缓存：voice.ogg】
@@ -500,15 +508,15 @@ whalelife-plugin-channels-hub/
 
 ```bash
 npm run check        # tsc --noEmit（需要本地 devDependencies：@types/node、typescript）
-npm test             # 142 项单元测试：父插件策略/账号覆盖/渠道级即时开关/长回复转图片/文字转 PNG 渲染/omni 音频与文件视频处理/媒体缓存回退/人格路由/L2主动插话 Router/Hub/媒体/入站清洗/引用与触发/撤回清理/可观测性统计/子运行时/页面（含左侧竖排标签与渠道隐藏） + 四个子插件多账号配置、渠道开关、协议、附件、图片出站、视频下载与 TTS 计划
+npm test             # 143 项单元测试：父插件策略/账号覆盖/渠道级即时开关/长回复转图片/文字转 PNG 渲染/omni 音频与文件视频处理/媒体缓存回退/人格路由/L2主动插话 Router/Hub/媒体/入站清洗/引用与触发/撤回清理/可观测性统计/子运行时/页面（含左侧竖排标签与渠道隐藏） + 四个子插件多账号配置、渠道开关、协议、附件、图片出站、视频下载与 TTS 计划
 npm run test:linux   # 构建 Dockerfile.test（node:24-alpine）并在容器内跑同一套单元测试
 npm run test:docker  # 真实 WhaleLife Linux 镜像端到端测试（父插件 + QQ 子插件 + 假 omni 听说读写可选服务）
 ```
 
 当前环境实测结果：
 
-- Windows Node 24.19：`npm run check` 通过；`npm test` **142/142 通过**。
-- Linux `node:24-alpine`：`npm run test:linux` **142/142 通过**。
+- Windows Node 24.19：`npm run check` 通过；`npm test` **143/143 通过**。
+- Linux `node:24-alpine`：`npm run test:linux` **143/143 通过**。
 - 真实 WhaleLife 镜像（`docker.lan/whalelife:latest`，0.1.25）：`npm run test:docker` 通过，验证了：
   - 父插件 `channels-hub`、子插件 `channels-hub/qq`、假 `omni`（听说读写）可选服务插件同时 `active`；
   - 子插件通过纯数据 RPC 调用父插件 `channels-hub` 服务（`policy` / `ingest` / `submit` / `prepareOutbound` / `reportAdapter`）；

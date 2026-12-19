@@ -4,7 +4,7 @@
  */
 /**
  * 父插件统一媒体处理：
- *   - 图片：校验 PNG/JPEG/WebP、单张 ≤ 4 MiB、单轮 ≤ 16 张，交给宿主多模态；无效/不支持的图片缓存为本地路径；
+ *   - 图片：校验 PNG/JPEG/WebP、单张 ≤ 4 MiB、单轮 ≤ 16 张，交给宿主多模态并缓存原图路径（受 7 天 TTL / cacheMaxFileBytes 限制）；无效/不支持的图片也缓存为本地路径；
  *   - 音频：交给「听说读写」omni 的 ASR 转成文字；omni 缺失或失败时缓存音频文件并把路径与说明交给模型；
  *   - 文件与视频：交给 omni.read 处理；omni 缺失或失败时缓存原文件并把路径与说明交给模型；
  *   - 视频：子插件按 maxVideoBytes 下载字节后交给 omni.read（抽帧/音频转写）；未装或失败时缓存视频并把路径与说明交给模型。
@@ -208,6 +208,17 @@ export async function processAttachments(
       }
       images.push(image);
       stats.images += 1;
+      // 合法入站图片除了作为本条消息的图片附件交给宿主多模态，也把原图缓存到 data/media/（默认保留 7 天，
+      // 受 cacheMaxFileBytes 限制），并在正文给出缓存路径，让模型/Agent 之后仍可按路径保存、转发或复用。
+      const rawName = typeof raw.filename === "string" && raw.filename.trim() ? sanitizeFilename(raw.filename) : "";
+      const ext = image.mimeType === "image/png" ? "png" : image.mimeType === "image/webp" ? "webp" : "jpg";
+      const imageName = rawName || ("image." + ext);
+      const block = await cacheFallback(
+        context, stats, "image", imageName, image.mimeType, data,
+        "图片已作为本条消息的图片附件提供给模型，并已缓存原图",
+        { heading: "图片已缓存", hint: "模型可直接使用该绝对路径保存、转发或复用原图。" },
+      );
+      if (block) parts.push(block);
       continue;
     }
     if (kind === "audio") {
