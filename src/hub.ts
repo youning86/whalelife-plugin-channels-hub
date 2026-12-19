@@ -30,6 +30,7 @@ import {
   type HubRecentEvent,
   type HubRevokeInput,
   type HubRevokeResult,
+  type HubSoftBlacklistView,
   type HubStatus,
   type HubSubmitInput,
 } from "../shared/contract.ts";
@@ -84,6 +85,16 @@ type MuteEntry = {
   until: number;
 };
 
+type SoftBlacklistEntry = {
+  channel: ChannelId;
+  account: string;
+  senderId: string;
+  startedAt: number;
+  until: number;
+  lastTriggerAt: number;
+};
+
+const SOFT_BLACKLIST_WINDOW_MS = 60_000;
 const SEEN_LIMIT = 5000;
 const SEEN_TTL_MS = 30 * 60 * 1000;
 const RECENT_LIMIT = 50;
@@ -149,6 +160,10 @@ export class Hub {
   #outboundImages = new Map<string, { images: HubOutboundImage[]; bytes: number; at: number; keys: string[] }>();
   /** 群聊暂时禁言（渠道 + 账号 + 群会话 → 到期时间）：禁言期间该群消息默认不触发（仍正常记入群历史缓存），到期自动解除。 */
   #mutes = new Map<string, MuteEntry>();
+  /** 软黑名单（渠道 + 机器人账号 + 发送者账号 → 条目）：频繁 @ 机器人时降低触发频率且回复不引用，到期自动解除。 */
+  #softBlacklist = new Map<string, SoftBlacklistEntry>();
+  /** 60 秒滑动窗口内的群聊 @ 机器人时间戳（仅统计非管理员且通过策略判定的明确 @ 消息；渠道 + 机器人账号 + 发送者账号）。 */
+  #mentionTimes = new Map<string, number[]>();
   #adapters = new Map<string, HubAdapterView>();
   #knownAccounts = new Map<ChannelId, Set<string>>();
   #seen = new Map<string, number>();
@@ -405,6 +420,24 @@ export class Hub {
       if (decision.text) this.#remember(event, decision.text);
       return this.#observedDrop(event, "group_muted");
     }
+    // 软黑名单：同一渠道+机器人账号下，一个非管理员账号在任意群聊 60 秒内明确 @ 机器人次数严格超过阈值
+    // （默认 3，即第 4 条）时，加入软黑名单一段时间（默认 20 分钟）。期间降低触发频率：未 @ 消息不触发主动插话；
+    // @ 消息每隔冷却秒数（默认 60 秒）最多触发一次，其余不触发但正常记入群历史缓存；期间该账号触发的回复不引用原消息。
+    if (event.kind === "group" && !policy.admins.includes(event.senderId)) {
+      this.#pruneSoftBlacklist();
+      let soft = this.#softEntryFor(event);
+      if (!soft && event.atMentioned) soft = this.#trackMention(event, policy);
+      if (soft) {
+        const cooldownMs = Math.max(0, Math.floor(Number(policy.softBlacklistCooldownSec) || 0)) * 1000;
+        const now = this.#now();
+        const allowed = event.atMentioned && decision.action === "dispatch" && now - soft.lastTriggerAt >= cooldownMs;
+        if (!allowed) {
+          if (decision.text) this.#remember(event, decision.text);
+          return this.#observedDrop(event, "soft_blacklisted");
+        }
+        soft.lastTriggerAt = now;
+      }
+    }
     if (decision.action === "observe") {
       // L2 Router：未 @ 的群消息先经触发/冷却/概率仲裁；未命中默认保持静默并只记入群历史。
       const routed = this.#router.evaluate(event, policy, decision.text);
@@ -458,7 +491,8 @@ export class Hub {
     // 才固定引用原消息；群聊中因回复机器人/称呼机器人/未 @ 全量消息触发的回复、关闭 quoteOnMention 的 @ 触发，以及 L2 主动插话，
     // 默认都直发不引用。标记由 prepareOutbound 一次性消费并返回 quote=false，各子插件统一去掉 replyTo；
     // Agent 显式调用 channels_hub_quote_reply 的 quote=true 仍优先。
-    const quoteByDefault = event.kind === "group" && event.atMentioned && policy.quoteOnMention && !options.activeInterject;
+    const quoteByDefault = event.kind === "group" && event.atMentioned && policy.quoteOnMention && !options.activeInterject
+      && this.#softEntryFor(event) === undefined;
     if (event.kind === "group" && !quoteByDefault) {
       this.#markNoQuote({ channel: event.channel, account: event.account, peer });
     }
@@ -765,6 +799,83 @@ export class Hub {
     return merged;
   }
 
+  #senderKey(channel: ChannelId, account: string, senderId: string): string {
+    return channel + "\0" + account + "\0" + senderId;
+  }
+
+  #pruneSoftBlacklist(): void {
+    const now = this.#now();
+    for (const [key, entry] of this.#softBlacklist) {
+      if (entry.until <= now) this.#softBlacklist.delete(key);
+    }
+    if (this.#softBlacklist.size > 5000) {
+      const oldest = [...this.#softBlacklist.entries()].sort((a, b) => a[1].until - b[1].until);
+      for (const [key] of oldest.slice(0, oldest.length - 2500)) this.#softBlacklist.delete(key);
+    }
+    for (const [key, list] of this.#mentionTimes) {
+      const recent = list.filter((at) => now - at < SOFT_BLACKLIST_WINDOW_MS);
+      if (recent.length) this.#mentionTimes.set(key, recent);
+      else this.#mentionTimes.delete(key);
+    }
+    while (this.#mentionTimes.size > 5000) {
+      const oldestKey = this.#mentionTimes.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.#mentionTimes.delete(oldestKey);
+    }
+  }
+
+  #softEntryFor(event: Pick<NormalizedEvent, "channel" | "account" | "senderId">): SoftBlacklistEntry | undefined {
+    const key = this.#senderKey(event.channel, event.account, event.senderId);
+    const entry = this.#softBlacklist.get(key);
+    if (!entry) return undefined;
+    if (entry.until <= this.#now()) {
+      this.#softBlacklist.delete(key);
+      return undefined;
+    }
+    return entry;
+  }
+
+  /** 记录一次群聊明确 @ 机器人；60 秒内次数严格超过策略阈值时加入软黑名单并返回新条目。 */
+  #trackMention(event: NormalizedEvent, policy: ChannelPolicy): SoftBlacklistEntry | undefined {
+    const limit = Math.max(0, Math.floor(Number(policy.softBlacklistMentionLimit) || 0));
+    if (limit <= 0) return undefined;
+    const key = this.#senderKey(event.channel, event.account, event.senderId);
+    const now = this.#now();
+    const recent = (this.#mentionTimes.get(key) ?? []).filter((at) => now - at < SOFT_BLACKLIST_WINDOW_MS);
+    recent.push(now);
+    if (recent.length > limit) {
+      const minutes = Math.max(1, Math.min(1440, Math.floor(Number(policy.softBlacklistMinutes) || 20)));
+      const entry: SoftBlacklistEntry = {
+        channel: event.channel,
+        account: event.account,
+        senderId: event.senderId,
+        startedAt: now,
+        until: now + minutes * 60_000,
+        lastTriggerAt: now,
+      };
+      this.#softBlacklist.set(key, entry);
+      this.#mentionTimes.delete(key);
+      if (this.#softBlacklist.size > 5000) {
+        const oldest = [...this.#softBlacklist.entries()].sort((a, b) => a[1].until - b[1].until);
+        for (const [oldKey] of oldest.slice(0, oldest.length - 2500)) this.#softBlacklist.delete(oldKey);
+      }
+      return entry;
+    }
+    this.#mentionTimes.set(key, recent);
+    return undefined;
+  }
+
+  #softView(entry: SoftBlacklistEntry, now: number): HubSoftBlacklistView {
+    return {
+      channel: entry.channel,
+      account: entry.account,
+      senderId: entry.senderId,
+      startedAt: new Date(entry.startedAt).toISOString(),
+      until: new Date(entry.until).toISOString(),
+      remainingSeconds: Math.max(0, Math.ceil((entry.until - now) / 1000)),
+    };
+  }
+
   #muteKey(channel: ChannelId, account: string, conversationId: string): string {
     return channel + "\0" + account + "\0" + conversationId;
   }
@@ -1017,10 +1128,14 @@ export class Hub {
       .sort((a, b) => CHANNEL_IDS.indexOf(a.channel) - CHANNEL_IDS.indexOf(b.channel) || a.adapterId.localeCompare(b.adapterId) || a.account.localeCompare(b.account))
       .map((item) => ({ ...item }));
     this.#pruneMutes();
+    this.#pruneSoftBlacklist();
     const now = this.#now();
     const mutes = [...this.#mutes.values()]
       .map((entry) => this.#muteView(entry, now))
       .sort((a, b) => a.channel.localeCompare(b.channel) || a.account.localeCompare(b.account) || a.conversationId.localeCompare(b.conversationId));
+    const softBlacklist = [...this.#softBlacklist.values()]
+      .map((entry) => this.#softView(entry, now))
+      .sort((a, b) => a.channel.localeCompare(b.channel) || a.account.localeCompare(b.account) || a.senderId.localeCompare(b.senderId));
     return {
       policies,
       accountPolicies,
@@ -1040,6 +1155,7 @@ export class Hub {
       },
       recent: this.#recent.map((item) => ({ ...item })),
       mutes,
+      softBlacklist,
     };
   }
 

@@ -103,6 +103,12 @@ export type ChannelPolicy = {
   rateLimitMax: number;
   /** 暂时禁言默认时长（分钟，1–1440，默认 15）：管理员在群里 @ 机器人要求闭嘴时，channels_hub_mute 未显式指定 minutes 则用该值。 */
   muteDefaultMinutes: number;
+  /** 软黑名单：同一机器人账号下，一个非管理员账号在任意群聊 60 秒内明确 @ 机器人次数严格超过该值时自动加入软黑名单；0 关闭（默认 3，即第 4 条触发）。 */
+  softBlacklistMentionLimit: number;
+  /** 软黑名单持续时长（分钟，1–1440，默认 20），到期自动解除。 */
+  softBlacklistMinutes: number;
+  /** 软黑名单期间同一账号 @ 触发的最小间隔秒数（5–3600，默认 60）：未到间隔的消息不触发但正常进群历史缓存；期间该账号触发的回复不引用原消息。 */
+  softBlacklistCooldownSec: number;
   /** 消息渠道 L2 Router：群聊未 @ 消息的主动插话（默认关闭，按渠道/账号策略启用）。 */
   activeInterjectEnabled: boolean;
   /** 通过消息条数/冷却闸门后，主动插话的触发概率（1–100%）。 */
@@ -255,6 +261,7 @@ export type HubDropReason =
   | "user_not_allowed"
   | "group_not_allowed"
   | "group_muted"
+  | "soft_blacklisted"
   | "ignored_prefix"
   | "blocked_keyword"
   | "not_mentioned"
@@ -418,6 +425,19 @@ export type HubMuteView = {
   remainingSeconds: number;
 };
 
+/** 当前生效的软黑名单条目：同一机器人账号下，某个频繁 @ 机器人的发送者账号被降低触发频率并禁止引用回复。 */
+export type HubSoftBlacklistView = {
+  channel: ChannelId;
+  account: string;
+  senderId: string;
+  /** 加入软黑名单时间（ISO 8601）。 */
+  startedAt: string;
+  /** 到期自动解除时间（ISO 8601）。 */
+  until: string;
+  /** 距到期剩余秒数（向上取整，最小 0）。 */
+  remainingSeconds: number;
+};
+
 export type HubStatus = {
   policies: Record<ChannelId, ChannelPolicy>;
   /** 已显式配置的账号级策略覆盖（渠道 → 账号 ID → 策略）。 */
@@ -430,6 +450,8 @@ export type HubStatus = {
   recent: HubRecentEvent[];
   /** 当前仍在生效的群聊暂时禁言列表（已过期的自动清理）。 */
   mutes: HubMuteView[];
+  /** 当前仍在生效的软黑名单列表（已过期的自动清理）。 */
+  softBlacklist: HubSoftBlacklistView[];
 };
 
 /** 父插件通过 ctx.provide("channels-hub", ...) 暴露的纯数据服务。 */

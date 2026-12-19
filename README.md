@@ -20,6 +20,7 @@
   - **出站 TTS**：父插件按渠道 `ttsMode` 调用 omni「说」合成语音（omni 未启用/不可用时自动回退文本）；默认 `ttsMode="auto"` 由 Agent 每轮通过 `channels_hub_reply_mode` 工具自主选择文字或语音（未调用默认文字；语音合成失败自动回退文字），也支持固定 `off` / `voice_only` / `voice_and_text`；`zonos` / `voice` 旧插件已被 omni 上位替代，不再接入；
   - **Agent 主动发送图片**：新增工具 `channels_hub_send_image`，Agent 在本轮回复前附上图片路径（绝对路径，或相对 omni 工作区的路径；支持 PNG/JPEG/WebP，单张 ≤4 MiB、单条回复最多 16 张且合计 ≤16 MiB）或 http/https 图片地址，图片会在文字回复前随本条回复发送，失败/超限不会排队；不负责图片来源或图库管理；
   - **暂时禁言（`channels_hub_mute`）**：管理员在群里明确 @ 机器人要求「闭嘴 / 安静 / 别说话 / 暂停本群」时，Agent 调用该工具把当前群聊/频道暂时屏蔽；默认时长取渠道/账号策略的 `muteDefaultMinutes`（默认 **15 分钟**，可在设置页调整为 1–1440 分钟），也可在工具 `minutes` 参数临时指定 1–1440 分钟。禁言按「渠道 + 账号 + 群会话」维度生效，期间该群消息默认**不触发**（返回 `group_muted` 且 `observed: true`：不回复、不调用模型、不触发主动插话 Router、不下载附件、不处理媒体；已签发未提交的媒体票据 submit 时同样不触发），但和普通未触发群消息一样**正文仍正常记入群历史缓存条目**，后续管理员 @ 机器人或到期恢复时会作为最近群历史上下文带出；**唯一例外是管理员明确 @ 机器人的消息无视屏蔽照常放行**（管理员 @ 其他群友、管理员普通消息、非管理员 @ 都按普通消息处理，仍不触发）；只有策略 `admins` 里的管理员能调用；到期自动恢复；`Hub.status().mutes` 暴露当前生效的禁言列表；
+  - **群聊软黑名单（防频繁 @ 刷屏）**：同一渠道 + 机器人账号下，一个非管理员账号在任意群聊 **60 秒内明确 @ 机器人次数严格超过阈值**（设置页「软黑名单：每分钟 @ 机器人次数阈值」，默认 3，即 60 秒内第 4 条；0 关闭）时，自动加入软黑名单 **20 分钟**（`softBlacklistMinutes` 可调 1–1440 分钟）。软黑名单期间降低触发频率：该账号未 @ 消息不触发主动插话；@ 消息每隔冷却秒数（`softBlacklistCooldownSec`，默认 60 秒，5–3600）最多触发一次，其余消息不触发但正文仍正常记入群历史缓存（`soft_blacklisted`、`observed: true`，不进入主动插话 Router、不签发 collect 票据、不下载附件）；期间该账号触发的回复一律不引用原消息（`quote=false`，Agent 显式 `channels_hub_quote_reply` 仍可覆盖），其他账号与管理员不受影响。软黑名单按「渠道 + 机器人账号 + 发送者账号」跨群生效，到期自动解除（不进主动插话 Router、不加黑名单名单字段，状态通过 `Hub.status().softBlacklist` 暴露）；
   - **默认引用策略由策略复选框「群聊被 @ 时引用原消息」（`quoteOnMention`，默认勾选）决定**：宿主会自动把入站消息 ID 作为 `replyTo` 传给适配器；私聊（`direct:`）默认直接发送并去掉该引用；群聊中只有明确 @ 机器人触发（平台 @ 实体/标记/手打 @ 机器人名，`atMentioned=true`）**且 `quoteOnMention=true`** 的消息默认保留引用（引用/@ 原消息）；取消该复选框后，@ 触发的回复也默认直发不引用。无论开关如何，回复机器人消息、开头称呼机器人名、未 @ 全量消息触发的回复，以及群聊 **L2 Router 主动插话** 都默认直发不引用。父插件对这些默认直发的群聊回复在派发时打上一次性 `plan.quote=false`（QQ/QQ 官方机器人/钉钉/KOOK/飞书/Telegram/Discord 统一在 `outgoingMessageFor` 处理）；只有 Agent 需要明确引用/回复某条原消息时调用 `channels_hub_quote_reply`，显式 `plan.quote=true` 才保留引用（优先级最高，不受复选框影响；一次性，10 分钟未消费自动过期）；
   - **长回复转图片（防刷屏）**：出站前若回复字符数严格超过 `longReplyToImageThreshold` 且渠道开启 `longReplyToImage`，父插件用内置纯 Node 渲染器把回复排成白底长图 PNG（自动换行、Markdown 轻量降噪、超高自动分页），子插件按平台发送图片；可配置只发图片或同时发送文字版；渲染失败自动回退普通文本/TTS 流程；与 Agent 主动排队的图片合并（合计不超过 16 张，自动分页优先保留）；
   - 总览页与只读状态工具。
@@ -139,6 +140,13 @@ WhaleLife 主干：人格、记忆、会话、模型、工具、回复
 
 **暂时禁言（`channels_hub_mute`）**：管理员在群聊/频道里明确 @ 机器人要求闭嘴时，Agent 调用 `channels_hub_mute({ minutes? })`：不传 `minutes` 使用当前渠道/账号策略的 `muteDefaultMinutes`（默认 15 分钟），传入时必须是 1–1440 的整数分钟。工具校验当前会话是群聊（私聊/网页会话报错）且 `session.sender` 在该策略 `admins` 中（非管理员/无法确认发送者报错），随后按「渠道 + 账号 + 群会话（`group:<conversationId>` 第一段）」记录到期时间。禁言期间该群任何入站消息（无论是否 @、是否管理员、普通消息或带媒体）默认**不触发**：返回 `drop(group_muted)` 且 `observed: true`，不进入主动插话 Router、不走限频、不签发 collect 票据或处理附件，但正文仍正常 `#remember` 进群历史缓存环（与普通未 @ 群消息同款缓存条目），管理员之后 @ 机器人时通过 `【群聊最近 N 条】` 作为上下文带出；**管理员明确 @ 机器人的消息是唯一例外**（`atMentioned=true` 且发送者在 `admins` 中），无视屏蔽照常放行（包括其待提交媒体票据）；管理员 @ 其他群友或普通消息仍按普通消息处理（不触发但进历史缓存）。禁言到期后下一条消息自动恢复正常，无需手动解除。工具返回值包含 `muted`、`minutes`、`startedAt`、`until`、`remainingSeconds` 与说明。
 
+**软黑名单（频繁 @ 防刷屏）**：按「渠道 + 机器人账号 + 发送者账号」记录明确 @ 机器人的时间戳（60 秒滑动窗口，仅统计非管理员且已通过黑名单/关键词等策略判定的群聊 @ 消息）。当同一发送者在窗口内明确 @ 机器人的次数严格超过 `softBlacklistMentionLimit`（默认 3，即第 4 条；`0` 关闭）时，立即加入软黑名单 `softBlacklistMinutes` 分钟（默认 20 分钟），并清空该账号的 @ 计数；被软黑名单的触发本身不触发、不派发，但正文进入群历史缓存。软黑名单期间（同一渠道/机器人账号下跨群生效）：
+- 该账号的未 @ 群消息不触发主动插话 Router（`activeInterject` 也不触发）；
+- 该账号明确 @ 机器的消息仅在距上次允许触发满 `softBlacklistCooldownSec` 秒（默认 60 秒，5–3600）时允许触发一次，其余 @ 消息不触发（不进入 Router、不走限频、不签发 collect 票据、不处理附件），但正文正常记入群历史缓存，返回 `drop(soft_blacklisted, observed: true)`；
+- 允许触发的那条走正常派发/媒体两阶段流程，但其回复在本轮统一打上禁引用标记 `plan.quote=false`，子插件通过 `outgoingMessageFor` 去掉 `replyTo`，即回复不引用原消息；Agent 显式调用 `channels_hub_quote_reply` 时仍优先保留引用；
+- 管理员账号完全不受软黑名单限制，也不计入 @ 次数；其他账号不受影响；
+- 软黑名单与触发计数仅保存在内存中（重启清零），到期自动清理；`Hub.status().softBlacklist` 返回当前生效条目与剩余秒数，最近入站记录/`byReason` 可看到 `soft_blacklisted`。
+
 **Agent 主动发图**：Agent 在一轮对话中调用 `channels_hub_send_image({ path })`（本地路径；绝对路径，或相对 omni 工作区的路径，便于直接使用 omni SVG/ComfyUI/自存图库返回的路径）或 `{ url }`（http/https，不跟随重定向、20 秒超时、≤4 MiB）。工具校验图片魔数与大小后把图片排入当前渠道会话的本条回复队列，支持多次调用累积；最终回复时 `prepareOutbound` 把图片合并进 `HubOutboundPlan.images`，各子插件按「语音 → 图片 → 文字」顺序发送，文字作为配文。未发送的队列 10 分钟自动失效；超过 16 张 / 单张 4 MiB / 合计 16 MiB 会在工具调用时直接报错，不会部分排队。仅支持 PNG/JPEG/WebP。
 
 ## 目录结构
@@ -243,6 +251,9 @@ whalelife-plugin-channels-hub/
 | `rateLimitWindowSec` | `60` | 限频窗口秒数（5–3600） |
 | `rateLimitMax` | `20` | 窗口内同一发送者最多触发轮数（0 表示不限频，最大 1000） |
 | `muteDefaultMinutes` | `15` | 暂时禁言默认时长（分钟，1–1440）：管理员在群里 @ 机器人要求闭嘴时，`channels_hub_mute` 未显式传 `minutes` 则屏蔽本群该时长；工具参数可临时指定 1–1440 分钟。到期自动恢复，仅管理员可调用；禁言期间消息不触发但正常记入群历史缓存，管理员明确 @ 机器人的消息无视屏蔽放行 |
+| `softBlacklistMentionLimit` | `3` | 软黑名单阈值（0–100，0 关闭）：同一渠道+机器人账号下，非管理员账号在任意群聊 60 秒内明确 @ 机器人次数**严格超过**该值时自动加入软黑名单（默认 3，即第 4 条触发） |
+| `softBlacklistMinutes` | `20` | 软黑名单持续时长（分钟，1–1440，默认 20），到期自动解除 |
+| `softBlacklistCooldownSec` | `60` | 软黑名单期间触发冷却（秒，5–3600，默认 60）：期间该账号未 @ 消息不触发主动插话；@ 消息每隔该冷却秒数最多触发一次，其余不触发但正常进群历史缓存；期间该账号触发的回复不引用原消息（Agent 显式 `channels_hub_quote_reply` 除外） |
 | `activeInterjectEnabled` | `false` | L2 Router 主动插话开关；**默认关闭**，需用户主动启用。仅对群聊未 @ 机器人的消息生效 |
 | `activeInterjectChance` | `5` | 通过消息间隔与冷却闸门后的触发概率（1–100%） |
 | `activeInterjectMinMessages` | `10` | 两次主动插话之间至少先观察到的未 @ 群消息数（0–100） |
@@ -291,7 +302,7 @@ whalelife-plugin-channels-hub/
 - 仅对 `group` 且 `groupRequireMention=true` 的未 @ 消息生效；单聊、已 @ 消息及关闭 @ 要求的群聊按原规则直接派发。
 - 未 @ 消息带媒体时同样先走两阶段：Router 命中后返回 `collect`，附件物化并 `submit` 后才派发；未命中不下载媒体。
 - Router 状态只保存在内存中（插件重启/重载后清零），与去重、限频、群历史一致；统计通过 `hub.status().stats.router` 暴露（`candidates`、`triggered`、`muted`、`mutedBy`），设置页总览显示主动插话次数。
-- **群聊默认引用规则（@ 触发 + `quoteOnMention` 复选框）**：子插件在 `HubInboundEvent.atMentioned` 区分「明确 @ 机器人触发」与「回复机器人/开头称呼/未 @ 全量消息」；父插件仅在群聊、`atMentioned=true` 且当前渠道/账号策略的 `quoteOnMention` 为 `true`（设置页复选框「群聊被 @ 时引用原消息」，默认勾选）时保留默认引用。取消复选框后，@ 触发的回复也和其他群聊触发（含主动插话）一样在派发时标记一次性禁引用，回复经 `prepareOutbound` 带上 `quote=false`，各子插件通过 `outgoingMessageFor` 去掉 `replyTo` 直接发送；旧子插件未提供 `atMentioned` 时按 `mentioned=true` 兼容为 @ 触发。若 Agent 明确调用 `channels_hub_quote_reply`，显式 `quote=true` 优先，任何场景（含关闭复选框与主动插话）都保留引用。
+- **群聊默认引用规则（@ 触发 + `quoteOnMention` 复选框）**：子插件在 `HubInboundEvent.atMentioned` 区分「明确 @ 机器人触发」与「回复机器人/开头称呼/未 @ 全量消息」；父插件仅在群聊、`atMentioned=true`、当前渠道/账号策略的 `quoteOnMention` 为 `true`（设置页复选框「群聊被 @ 时引用原消息」，默认勾选）且发送者不在软黑名单期间时保留默认引用。取消复选框后，@ 触发的回复也和其他群聊触发（含主动插话、软黑名单期间触发的回复）一样在派发时标记一次性禁引用，回复经 `prepareOutbound` 带上 `quote=false`，各子插件通过 `outgoingMessageFor` 去掉 `replyTo` 直接发送；旧子插件未提供 `atMentioned` 时按 `mentioned=true` 兼容为 @ 触发。若 Agent 明确调用 `channels_hub_quote_reply`，显式 `quote=true` 优先，任何场景（含关闭复选框与主动插话）都保留引用。
 - 当前阶段是平台无关的规则/间隔/冷却/概率 Router，不调用 Embedding/SLM，不改变宿主已注册适配器的人格绑定。
 
 ### 多账号与人格路由
@@ -416,11 +427,12 @@ whalelife-plugin-channels-hub/
 5. 黑名单（最高优先级，不管是否 @、是否管理员）：`denyUsers` → `denyGroups`（仅群聊）直接 `drop`，不进历史、不进入主动插话 Router、不签发 collect 票据；随后非管理员再检查 `allowUsers` → `allowGroups`（仅群聊）
 6. 正文统一去噪修剪；`ignoredPrefixes` → `blockedKeywords`
 7. 群聊暂时禁言：若该群仍在禁言期，且不是「管理员明确 @ 机器人」（`atMentioned=true` 且发送者在策略 `admins` 中），先走完上述策略判定（黑名单/前缀/关键词等仍正常丢弃），再把正文记入群历史缓存并返回 `drop(group_muted, observed: true)`：不进入主动插话 Router、不走限频、不签发 collect 票据或处理附件、不调用模型；管理员 @ 其他群友或普通消息同样按普通消息处理（不触发但进历史缓存）；管理员明确 @ 机器人继续走下面的正常流程
-8. 群聊 `groupRequireMention` 且未 @（含回复/称呼 Bot）：如果正文非空则记入群历史，返回 `not_mentioned`（不签发 collect，不下载附件）
-9. 纯文本空消息 → `empty`
-10. 限频（管理员豁免；在 collect 阶段就占用窗口，避免被过滤的媒体被下载）
-11. 纯文本 → 直接生成 dispatch；带媒体 → 签发一次性票据返回 `collect(ticket, limits)`，`submit` 后由父插件统一处理附件、合并正文、附引用前缀/群历史并截断到宿主上限，返回最终 `dispatch` 或 `drop`
-12. 票据有效期由 `media.ticketTtlSec` 配置（默认 120 秒，10–600）、最多 500 张；过期票据自动 `drop(expired)`；重复 `submit` 或已被撤回清理的票据返回 `expired`；submit 时若群处于暂时禁言期，普通票据同样不触发（`drop(group_muted, observed: true)`，正文记入群历史缓存，不处理附件），管理员明确 @ 机器人的票据除外
+8. 群聊软黑名单：非管理员账号 60 秒内明确 @ 机器人次数严格超过 `softBlacklistMentionLimit`（默认 3）时加入软黑名单 `softBlacklistMinutes`（默认 20 分钟），本次触发不触发但进群历史缓存。软黑名单期间该账号任何消息（无论是否 @）若未满足「明确 @ 机器人 + 距上次允许触发已满 `softBlacklistCooldownSec` 秒（默认 60）」的条件，则不进入 Router/限频/collect，记入群历史缓存并返回 `drop(soft_blacklisted, observed: true)`；满足条件的 @ 消息放行一次并刷新上次触发时间，随后 `#dispatchEvent` 因发送者在软黑名单期而强制标记 `quote=false`（回复不引用；Agent 显式 `quote=true` 仍优先）。管理员完全不受软黑名单限制且不计数
+9. 群聊 `groupRequireMention` 且未 @（含回复/称呼 Bot）：如果正文非空则记入群历史，返回 `not_mentioned`（不签发 collect，不下载附件）
+10. 纯文本空消息 → `empty`
+11. 限频（管理员豁免；在 collect 阶段就占用窗口，避免被过滤的媒体被下载）
+12. 纯文本 → 直接生成 dispatch；带媒体 → 签发一次性票据返回 `collect(ticket, limits)`，`submit` 后由父插件统一处理附件、合并正文、附引用前缀/群历史并截断到宿主上限，返回最终 `dispatch` 或 `drop`
+13. 票据有效期由 `media.ticketTtlSec` 配置（默认 120 秒，10–600）、最多 500 张；过期票据自动 `drop(expired)`；重复 `submit` 或已被撤回清理的票据返回 `expired`；submit 时若群处于暂时禁言期，普通票据同样不触发（`drop(group_muted, observed: true)`，正文记入群历史缓存，不处理附件），管理员明确 @ 机器人的票据除外
 
 ## 权限与宿主适配
 
@@ -585,15 +597,15 @@ whalelife-plugin-channels-hub/
 
 ```bash
 npm run check        # tsc --noEmit（需要本地 devDependencies：@types/node、typescript）
-npm test             # 175 项单元测试：父插件策略/账号覆盖/渠道级即时开关/长回复转图片/文字转 PNG 渲染/omni 音频与文件视频处理/媒体缓存回退/人格路由/L2主动插话 Router/Hub/媒体/入站清洗/引用与触发/撤回清理/可观测性统计/子运行时/页面（含左侧竖排标签与渠道隐藏） + 七个子插件多账号配置、渠道开关、协议、附件、图片出站、视频下载与 TTS 计划
+npm test             # 177 项单元测试：父插件策略/账号覆盖/渠道级即时开关/长回复转图片/文字转 PNG 渲染/omni 音频与文件视频处理/媒体缓存回退/人格路由/L2主动插话 Router/Hub/媒体/入站清洗/引用与触发/撤回清理/可观测性统计/子运行时/页面（含左侧竖排标签与渠道隐藏） + 七个子插件多账号配置、渠道开关、协议、附件、图片出站、视频下载与 TTS 计划
 npm run test:linux   # 构建 Dockerfile.test（node:24-alpine）并在容器内跑同一套单元测试
 npm run test:docker  # 真实 WhaleLife Linux 镜像端到端测试（父插件 + QQ 子插件 + 假 omni 听说读写可选服务）
 ```
 
 当前环境实测结果：
 
-- Windows Node 24.19：`npm run check` 通过；`npm test` **175/175 通过**。
-- Linux `node:24-alpine`：`npm run test:linux` **175/175 通过**。
+- Windows Node 24.19：`npm run check` 通过；`npm test` **177/177 通过**。
+- Linux `node:24-alpine`：`npm run test:linux` **177/177 通过**。
 - 真实 WhaleLife 镜像（`docker.lan/whalelife:latest`，0.1.25）：`npm run test:docker` 通过，验证了：
   - 父插件 `channels-hub`、子插件 `channels-hub/qq`、假 `omni`（听说读写）可选服务插件同时 `active`；
   - 子插件通过纯数据 RPC 调用父插件 `channels-hub` 服务（`policy` / `ingest` / `submit` / `prepareOutbound` / `reportAdapter`）；

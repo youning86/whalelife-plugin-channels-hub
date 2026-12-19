@@ -1343,6 +1343,182 @@ test("群聊默认引用策略：仅明确 @ 触发的消息固定引用；回�
   assert.equal(directPlan.quote, undefined);
 });
 
+test("软黑名单：群聊 60 秒内 @ 机器人超过 3 条自动加入 20 分钟，期间降低触发频率、未触发消息进群历史、回复不引用；管理员不受限；到期恢复", async () => {
+  let clock = NOW;
+  const hub = new Hub({
+    settings: settingsWith({
+      admins: ["admin"],
+      rateLimitMax: 0,
+      quoteOnMention: true,
+      softBlacklistMentionLimit: 3,
+      softBlacklistMinutes: 20,
+      softBlacklistCooldownSec: 60,
+      activeInterjectEnabled: true,
+      activeInterjectChance: 100,
+      activeInterjectMinMessages: 0,
+      activeInterjectCooldownSec: 0,
+      activeInterjectUserCooldownSec: 0,
+    }),
+    now: () => clock,
+    random: () => 0,
+  });
+  const at = (id: string, sender: string, text: string) => event({
+    kind: "group", conversationId: "g1", senderId: sender, messageId: id, text, mentioned: true, atMentioned: true,
+  });
+
+  // 前 3 条 @ 机器人正常触发，且默认保留引用（prepareOutbound 不返回 quote=false）
+  const first = await hub.ingest(at("m1", "u1", "@机器人 第一条"));
+  assert.equal(first.action, "dispatch");
+  assert.equal((await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "group:g1:u1", text: "回复1" })).quote, undefined);
+  assert.equal((await hub.ingest(at("m2", "u1", "@机器人 第二条"))).action, "dispatch");
+  assert.equal((await hub.ingest(at("m3", "u1", "@机器人 第三条"))).action, "dispatch");
+  assert.equal((await hub.status()).softBlacklist.length, 0, "60 秒内 3 条 @ 未超过阈值，不进软黑名单");
+
+  // 第 4 条（严格大于 3）触发软黑名单：本条不触发，但正常进入群历史缓存
+  clock = NOW + 5000;
+  const fourth = await hub.ingest(at("m4", "u1", "@机器人 第四条"));
+  assert.equal(fourth.action, "drop");
+  if (fourth.action === "drop") {
+    assert.equal(fourth.reason, "soft_blacklisted");
+    assert.equal(fourth.observed, true);
+  }
+  let status = await hub.status();
+  assert.equal(status.softBlacklist.length, 1);
+  assert.equal(status.softBlacklist[0].senderId, "u1");
+  assert.equal(Date.parse(status.softBlacklist[0].until) - Date.parse(status.softBlacklist[0].startedAt), 20 * 60_000);
+  assert.equal(status.softBlacklist[0].remainingSeconds, 1200);
+
+  // 软黑名单期间的未 @ 消息不触发主动插话（Router 也不评估），但进入群历史缓存
+  const quiet = await hub.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "m5", text: "软黑名单未@消息", mentioned: false, atMentioned: false }));
+  assert.equal(quiet.action, "drop");
+  if (quiet.action === "drop") {
+    assert.equal(quiet.reason, "soft_blacklisted");
+    assert.equal(quiet.observed, true);
+  }
+  // 冷却 60 秒内再 @：不触发，进入历史缓存
+  clock = NOW + 5000 + 30_000;
+  const cooling = await hub.ingest(at("m6", "u1", "@机器人 冷却中"));
+  assert.equal(cooling.action, "drop");
+  if (cooling.action === "drop") {
+    assert.equal(cooling.reason, "soft_blacklisted");
+    assert.equal(cooling.observed, true);
+  }
+  status = await hub.status();
+  assert.equal(status.stats.router.candidates, 0, "软黑名单用户的未 @ 消息不进入主动插话 Router");
+  assert.equal(status.stats.router.triggered, 0);
+
+  // 距上次允许触发满 60 秒：允许触发一次；回复不引用（quote=false），群历史带出软黑名单期间消息
+  clock = NOW + 5000 + 60_000;
+  const allowed = await hub.ingest(at("m7", "u1", "@机器人 冷却结束"));
+  assert.equal(allowed.action, "dispatch");
+  if (allowed.action === "dispatch") {
+    assert.equal(allowed.historyApplied, true, "软黑名单期间未触发消息已进入群历史缓存");
+    assert.match(allowed.message.text, /软黑名单未@消息/);
+    assert.match(allowed.message.text, /@机器人 冷却中/);
+  }
+  const softPlan = await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "group:g1:u1", text: "软黑名单期间回复" });
+  assert.equal(softPlan.quote, false, "软黑名单期间该账号触发的回复不引用原消息");
+  const afterSoft = await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "group:g1:u1", text: "下一条" });
+  assert.equal(afterSoft.quote, undefined, "禁引用标记用后即消");
+
+  // 其他账号不受影响：正常 @ 触发且仍默认引用
+  const other = await hub.ingest(at("o1", "u2", "@机器人 别人的消息"));
+  assert.equal(other.action, "dispatch");
+  assert.equal((await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "group:g1:u2", text: "别人的回复" })).quote, undefined);
+
+  // 管理员频繁 @ 不计入软黑名单、不被降频，回复仍默认引用
+  for (let index = 0; index < 5; index += 1) {
+    const adminResult = await hub.ingest(at("a" + index, "admin", "@机器人 管理员" + index));
+    assert.equal(adminResult.action, "dispatch", "管理员频繁 @ 不受软黑名单限制");
+  }
+  assert.equal((await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "group:g1:admin", text: "管理员回复" })).quote, undefined);
+  status = await hub.status();
+  assert.deepEqual(status.softBlacklist.map((item) => item.senderId), ["u1"], "只有频繁 @ 的非管理员账号进入软黑名单");
+
+  // 冷却内再次 @ 仍不触发
+  clock += 10_000;
+  const again = await hub.ingest(at("m8", "u1", "@机器人 又来了"));
+  assert.equal(again.action, "drop");
+  if (again.action === "drop") assert.equal(again.reason, "soft_blacklisted");
+
+  // 20 分钟到期自动解除：恢复默认触发与引用
+  clock = NOW + 5000 + 20 * 60_000 + 1;
+  const expired = await hub.ingest(at("m9", "u1", "@机器人 到期恢复"));
+  assert.equal(expired.action, "dispatch");
+  assert.equal((await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "group:g1:u1", text: "恢复后的回复" })).quote, undefined, "软黑名单到期后恢复默认引用策略");
+  status = await hub.status();
+  assert.equal(status.softBlacklist.length, 0, "到期软黑名单自动清理");
+});
+
+test("软黑名单可配置：60 秒滚动窗口、阈值 1 / 0 关闭、自定义时长与冷却秒数、冷却内媒体 @ 不签发 collect 票据", async () => {
+  // 60 秒滚动窗口：t0/t+20/t+50 共 3 条不触发；t+70 时 t0 已滑出窗口仍只有 3 条；t+71 才超过 3 条
+  let clock = NOW;
+  const rolling = new Hub({ settings: settingsWith({ softBlacklistMentionLimit: 3, softBlacklistCooldownSec: 60 }), now: () => clock });
+  const at = (id: string, text = "@机器人") => event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: id, text, mentioned: true, atMentioned: true });
+  assert.equal((await rolling.ingest(at("r1"))).action, "dispatch");
+  clock = NOW + 20_000;
+  assert.equal((await rolling.ingest(at("r2"))).action, "dispatch");
+  clock = NOW + 50_000;
+  assert.equal((await rolling.ingest(at("r3"))).action, "dispatch");
+  clock = NOW + 70_000;
+  assert.equal((await rolling.ingest(at("r4"))).action, "dispatch", "t0 的 @ 已滑出 60 秒窗口，当前窗口内仍只有 3 条");
+  clock = NOW + 71_000;
+  const fifth = await rolling.ingest(at("r5"));
+  assert.equal(fifth.action, "drop");
+  if (fifth.action === "drop") assert.equal(fifth.reason, "soft_blacklisted");
+
+  // 阈值 1 + 自定义时长 5 分钟 / 冷却 30 秒
+  let clock2 = NOW;
+  const custom = new Hub({
+    settings: settingsWith({ softBlacklistMentionLimit: 1, softBlacklistMinutes: 5, softBlacklistCooldownSec: 30, quoteOnMention: true }),
+    now: () => clock2,
+  });
+  assert.equal((await custom.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "c1", text: "@机器人 1", mentioned: true, atMentioned: true }))).action, "dispatch");
+  const second = await custom.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "c2", text: "@机器人 2", mentioned: true, atMentioned: true }));
+  assert.equal(second.action, "drop");
+  if (second.action === "drop") assert.equal(second.reason, "soft_blacklisted");
+  let customStatus = await custom.status();
+  assert.equal(Date.parse(customStatus.softBlacklist[0].until) - Date.parse(customStatus.softBlacklist[0].startedAt), 5 * 60_000);
+  // 冷却内带媒体 @ 消息：不触发、不签发 collect 票据，正文进历史缓存
+  clock2 = NOW + 1000;
+  const mediaCooling = await custom.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "c3", text: "@机器人 带图", hasMedia: true, mentioned: true, atMentioned: true }));
+  assert.equal(mediaCooling.action, "drop");
+  if (mediaCooling.action === "drop") {
+    assert.equal(mediaCooling.reason, "soft_blacklisted");
+    assert.equal(mediaCooling.observed, true);
+  }
+  customStatus = await custom.status();
+  assert.equal(customStatus.stats.media.submitted, 0, "软黑名单冷却内的媒体 @ 不签发 collect 票据");
+  // 30 秒冷却到：允许触发，回复不引用
+  clock2 = NOW + 30_000;
+  const customAllowed = await custom.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "c4", text: "@机器人 冷却结束", mentioned: true, atMentioned: true }));
+  assert.equal(customAllowed.action, "dispatch");
+  assert.equal((await custom.prepareOutbound({ channel: "qq", account: "acc", peer: "group:g1:u1", text: "回复" })).quote, false);
+  // 5 分钟到期：恢复
+  clock2 = NOW + 5 * 60_000 + 1;
+  const customExpired = await custom.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "c5", text: "@机器人 到期", mentioned: true, atMentioned: true }));
+  assert.equal(customExpired.action, "dispatch");
+  assert.equal((await custom.prepareOutbound({ channel: "qq", account: "acc", peer: "group:g1:u1", text: "回复" })).quote, undefined);
+  customStatus = await custom.status();
+  assert.equal(customStatus.softBlacklist.length, 0);
+
+  // 阈值 0 关闭软黑名单：高频 @ 全部正常触发
+  const off = new Hub({ settings: settingsWith({ softBlacklistMentionLimit: 0, rateLimitMax: 0 }), now: () => NOW });
+  for (let index = 0; index < 6; index += 1) {
+    const result = await off.ingest(event({ kind: "group", conversationId: "g1", senderId: "u1", messageId: "x" + index, text: "@机器人 " + index, mentioned: true, atMentioned: true }));
+    assert.equal(result.action, "dispatch");
+  }
+  assert.equal((await off.status()).softBlacklist.length, 0);
+  // 配置收敛边界
+  assert.equal(sanitizePolicy({ softBlacklistMentionLimit: 999 }).softBlacklistMentionLimit, 100);
+  assert.equal(sanitizePolicy({ softBlacklistMentionLimit: 0 }).softBlacklistMentionLimit, 0);
+  assert.equal(sanitizePolicy({ softBlacklistMinutes: 0 }).softBlacklistMinutes, 1);
+  assert.equal(sanitizePolicy({ softBlacklistCooldownSec: 1 }).softBlacklistCooldownSec, 5);
+  assert.equal(sanitizePolicy({}).softBlacklistMentionLimit, 3);
+  assert.equal(sanitizePolicy({}).softBlacklistMinutes, 20);
+  assert.equal(sanitizePolicy({}).softBlacklistCooldownSec, 60);
+});
+
 test("quoteOnMention 复选框：默认 true 时群聊 @ 触发固定引用；关闭后 @ 触发也默认 quote=false（文本与媒体票据路径），显式 channels_hub_quote_reply 仍优先", async () => {
   const offHub = new Hub({ settings: settingsWith({ quoteOnMention: false }), now: () => NOW });
   const at = await offHub.ingest(event({ kind: "group", conversationId: "g1", messageId: "q-1", text: "@机器人 在吗", mentioned: true, atMentioned: true }));
