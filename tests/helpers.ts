@@ -182,7 +182,7 @@ export function fakeHub(overrides: Partial<ChannelPolicy> = {}): FakeHub {
       for (const raw of Array.isArray(input.attachments) ? input.attachments : []) {
         if (!raw || typeof raw !== "object") continue;
         if (raw.kind === "image" && raw.data instanceof Uint8Array) images.push({ type: "image", mimeType: raw.mime === "image/jpeg" ? "image/jpeg" : raw.mime === "image/webp" ? "image/webp" : "image/png", data: raw.data });
-        else if (raw.kind === "audio") parts.push(raw.data instanceof Uint8Array ? "[语音] 已转写" : "[语音]");
+        else if (raw.kind === "audio") parts.push(raw.data instanceof Uint8Array ? "【语音转写】已转写" : "[语音]");
         else if (raw.kind === "file") parts.push("[文件：" + (raw.filename || "文件") + "]");
         else if (raw.kind === "video") parts.push("[视频]");
         else if (raw.kind === "text" && raw.text) parts.push(String(raw.text));

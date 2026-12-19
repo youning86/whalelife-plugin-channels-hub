@@ -219,7 +219,7 @@ export async function processAttachments(
           const text = cleanTranscription(result);
           if (text) {
             stats.transcribed += 1;
-            parts.push("[语音] " + text);
+            parts.push("【语音转写】" + text);
             continue;
           }
           stats.asrFailed += 1;

@@ -55,7 +55,7 @@ test("图片附件：只保留合法 PNG/JPEG/WebP，单张 ≤4 MiB、最多 16
   assert.ok(result.stats.dropped >= 4);
 });
 
-test("音频附件：omni/ASR 转写为 [语音] 文本；无字节/关闭保留占位；无服务或失败且有缓存时返回缓存路径与说明", async () => {
+test("音频附件：omni/ASR 转写为【语音转写】文本；无字节/关闭保留 [语音] 占位；无服务或失败且有缓存时返回缓存路径与说明", async () => {
   const calls: any[] = [];
   const audio = enc("RIFFfake-audio");
   const transcribe = async (input: any) => { calls.push(input); return "今天天气不错"; };
@@ -63,7 +63,7 @@ test("音频附件：omni/ASR 转写为 [语音] 文本；无字节/关闭保留
     { kind: "audio", mime: "audio/ogg", filename: "voice.ogg", data: audio },
     { kind: "audio", data: audio },
   ], "帮我听听", { settings: { ...DEFAULT_MEDIA }, transcribe });
-  assert.equal(result.text, "帮我听听\n[语音] 今天天气不错\n[语音] 今天天气不错");
+  assert.equal(result.text, "帮我听听\n【语音转写】今天天气不错\n【语音转写】今天天气不错");
   assert.equal(result.stats.audio, 2);
   assert.equal(result.stats.transcribed, 2);
   assert.equal(calls.length, 2);

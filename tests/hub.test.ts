@@ -397,7 +397,7 @@ test("媒体消息两阶段：ingest 返回 collect，submit 后父插件统一 
   assert.equal(readCalls[1].kind, undefined);
   assert.match(done.message.text, /^【群聊最近 1 条/);
   assert.match(done.message.text, /大家好/);
-  assert.match(done.message.text, /\[语音\] 语音里的内容/);
+  assert.match(done.message.text, /【语音转写】语音里的内容/);
   assert.match(done.message.text, /【视频：clip\.mp4 · 听说读写处理】\n视频处理结果\n【视频结束】/);
   assert.match(done.message.text, /【文件：note\.txt · 听说读写处理】\n文件正文\n【文件结束】/);
   assert.equal(done.historyApplied, true);
@@ -699,8 +699,8 @@ test("可观测性统计：媒体/ASR 失败、TTS 成功/失败/无服务、重
     });
     assert.equal(done.action, "dispatch");
     if (done.action === "dispatch") {
-      assert.match(done.message.text, /\[语音\] 转写成功/);
-      assert.equal((done.message.text.match(/\[语音\]/g) ?? []).length, 2, "ASR 失败保留 [语音] 占位");
+      assert.match(done.message.text, /【语音转写】转写成功/);
+      assert.equal((done.message.text.match(/\[语音\]/g) ?? []).length, 1, "ASR 失败保留 [语音] 占位");
     }
   }
   // TTS：成功 / 失败（未知服务另测）

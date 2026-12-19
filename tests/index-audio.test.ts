@@ -80,7 +80,7 @@ test("音频服务使用 omni（听说读写）：ASR 与 TTS 都走 omni，不�
   const bytes = new TextEncoder().encode("OggS-fake-audio");
   const done = await transcribe(bytes);
   assert.equal(done.action, "dispatch");
-  if (done.action === "dispatch") assert.match(done.message.text, /\[语音\] omni 转写文字/);
+  if (done.action === "dispatch") assert.match(done.message.text, /【语音转写】omni 转写文字/);
   const asrCall = calls.find((call) => call.kind === "asr")!;
   assert.equal(asrCall.via, "omni");
   assert.equal(asrCall.input.base64, Buffer.from(bytes).toString("base64"));

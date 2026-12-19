@@ -71,7 +71,7 @@
 父插件 channels-hub 服务 submit(ticket, attachments)
   ├─ 图片：校验 PNG/JPEG/WebP（魔数）≤ 4 MiB、最多 16 张 → 交给宿主多模态；
   │        无效/不支持的图片 → 缓存原图到 data/media/，正文写入路径与说明
-  ├─ 音频：调用 omni.transcribe（听说读写「听」）→ 转写文字追加 "[语音] 文字"；
+  ├─ 音频：调用 omni.transcribe（听说读写「听」）→ 转写成功追加 "【语音转写】文字"；
   │        omni 缺失或调用失败 → 缓存音频到 data/media/，正文写入路径与说明；
   │        关闭转写/无字节/超限 → "[语音]" 占位
   ├─ 文件：优先 omni.read（听说读写「读」：PDF/文本/图片等）→ "【文件：名字 · 听说读写处理】…"；
@@ -344,7 +344,7 @@ whalelife-plugin-channels-hub/
 父插件媒体处理细节（`src/media.ts` + `src/media-cache.ts`）：
 
 - **图片**：只接受 PNG/JPEG/WebP（按魔数嗅探），单张 ≤ 4 MiB，单轮最多 16 张；图片作为多模态输入交给宿主。没有可用图片且正文为空时按空消息丢弃；无效/不支持的图片在有缓存能力时落盘并在正文给出缓存路径与说明。
-- **音频**：调用 omni 的「听」（`omni.transcribe({ base64, mime?, filename? })`，由 omni 负责远程 ASR、SILK 解码、ffmpeg 转码），转写结果追加为 `[语音] 文字`；omni 失败/未装时把原始音频缓存到 `data/media/`，正文写入：
+- **音频**：调用 omni 的「听」（`omni.transcribe({ base64, mime?, filename? })`，由 omni 负责远程 ASR、SILK 解码、ffmpeg 转码），转写成功追加为 `【语音转写】文字`（区别于失败占位 `[语音]`，避免模型把成功转写误判成没收到音频）；omni 失败/未装时把原始音频缓存到 `data/media/`，正文写入：
   ```text
   【未处理音频已缓存：voice.ogg】
   类型：音频（audio/ogg，12345 字节）

@@ -198,7 +198,7 @@ async function main() {
   socket.send(JSON.stringify(privateEvent(504, 200, [{ type: "record", data: { url: "http://127.0.0.1:19003/audio.wav", file: "audio.wav" } }])));
   await wait(2600);
   const personaPromptShown = state.modelPrompts.slice(promptsBefore).some((text) => text.includes("PERSONA-WORK-2026"));
-  const audioPrompt = state.modelPrompts.slice(promptsBefore).find((text) => text.includes("音频已被ASR转写") && text.includes("[语音]") && text.includes("PERSONA-WORK-2026"));
+  const audioPrompt = state.modelPrompts.slice(promptsBefore).find((text) => text.includes("【语音转写】音频已被ASR转写") && text.includes("PERSONA-WORK-2026"));
   const audioRecord = state.sent.slice(sentBefore).find((item) =>
     item.action === "send_private_msg" && item.userId === 200 && item.segments.some((seg) => seg.type === "record" && seg.file === "base64://" + TTS_BASE64));
   await writeJson("/app/e2e-audio.json", { phase: state.phase, audioPrompt: audioPrompt || null, audioRecord: audioRecord || null, modelRequests: state.modelPrompts.length, sent: state.sent.slice() });
