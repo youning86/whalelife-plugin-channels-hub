@@ -95,8 +95,44 @@ async function loadUrlImage(rawUrl: string, options: ToolOptions): Promise<{ byt
   return { bytes, filename: name };
 }
 
-export function registerTools(ctx: BaseContext, hub: Hub, options: ToolOptions = {}): void {
+type ToolFailure = { ok: false; error: string };
+
+/** 工具的预期错误统一转成失败回执，绝不向宿主抛出：宿主会把未捕获的工具异常视为插件故障并切割整个插件。 */
+function toolFailure(error: unknown): ToolFailure {
+  let message = "";
+  if (error instanceof Error) message = error.message;
+  else if (typeof error === "string") message = error;
+  else {
+    try { message = JSON.stringify(error); } catch { message = String(error); }
+  }
+  message = String(message ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 500);
+  return { ok: false, error: message || "工具调用失败" };
+}
+
+type RegisteredTool = {
+  name: string;
+  description: string;
+  schema: Record<string, unknown>;
+  danger?: "safe" | "ask" | "full";
+  run(args: any, session?: any): unknown | Promise<unknown>;
+};
+
+/** 注册工具并兜底捕获所有异常，返回 { ok:false, error } 而不是 throw。 */
+function safeTool(ctx: BaseContext, tool: RegisteredTool): void {
   ctx.tools.register({
+    ...tool,
+    async run(args: any, session?: any) {
+      try {
+        return await tool.run(args, session);
+      } catch (error) {
+        return toolFailure(error);
+      }
+    },
+  });
+}
+
+export function registerTools(ctx: BaseContext, hub: Hub, options: ToolOptions = {}): void {
+  safeTool(ctx, {
     name: "channels_hub_status",
     description: "查看消息渠道中心当前各渠道的过滤/权限策略、子插件连接状态、收发统计与最近入站记录。",
     schema: {},
@@ -105,7 +141,7 @@ export function registerTools(ctx: BaseContext, hub: Hub, options: ToolOptions =
       return await hub.status();
     },
   });
-  ctx.tools.register({
+  safeTool(ctx, {
     name: "channels_hub_reply_mode",
     description: "选择本条渠道回复的发送方式（仅在渠道/账号策略的「语音回复」为「自主选择」时生效）：mode=voice 把本条回复合成语音发送（TTS 不可用或合成失败会自动回退为纯文本）；mode=text 按纯文本发送。默认 text；只影响当前这一条回复，处理完即消费。",
     schema: {
@@ -146,7 +182,7 @@ export function registerTools(ctx: BaseContext, hub: Hub, options: ToolOptions =
       };
     },
   });
-  ctx.tools.register({
+  safeTool(ctx, {
     name: "channels_hub_quote_reply",
     description: "让本条渠道回复引用/回复对方的原消息。默认情况下只有群聊中明确 @ 机器人触发、且当前渠道/账号策略勾选了「群聊被 @ 时引用原消息」（quoteOnMention=true）时才固定引用原消息；私聊、回复机器人/称呼机器人/未 @ 消息触发、关闭 quoteOnMention 的 @ 触发以及主动插话都直接发送、不引用。只有需要让这些默认不引用的回复明确引用/回复某条原消息时才调用本工具。只影响当前这一条回复，用后即消，10 分钟未消费自动失效。",
     schema: { type: "object", properties: {}, additionalProperties: false },
@@ -165,7 +201,7 @@ export function registerTools(ctx: BaseContext, hub: Hub, options: ToolOptions =
       };
     },
   });
-  ctx.tools.register({
+  safeTool(ctx, {
     name: "channels_hub_mute",
     description: "暂时禁言当前群聊/频道：把本群屏蔽一段时间（默认使用当前渠道/账号策略里的「暂时禁言默认时长」，默认 15 分钟；也可在 minutes 参数临时指定 1–1440 分钟）。当管理员在本群明确 @ 机器人要求「闭嘴 / 安静 / 别说话 / 暂停本群」时，应立即调用本工具禁言当前群，随后可简短确认已禁言。禁言期间本群消息默认不触发：不回复、不调用模型、不触发主动插话、不下载附件，但消息正文仍正常记入群历史缓存条目，后续管理员 @ 机器人或禁言到期后可作上下文；唯一例外是管理员明确 @ 机器人的消息无视禁言照常放行（管理员 @ 其他群友或普通消息按普通消息处理，仍不触发）。仅管理员可调用，非管理员调用会被拒绝；到期自动恢复，无需再次调用。",
     schema: {
@@ -203,7 +239,7 @@ export function registerTools(ctx: BaseContext, hub: Hub, options: ToolOptions =
       };
     },
   });
-  ctx.tools.register({
+  safeTool(ctx, {
     name: "channels_hub_send_image",
     description: "把图片随本条渠道回复发送到当前会话（QQ/QQ 官方机器人/KOOK/飞书/Telegram/Discord）。支持本地路径（绝对路径，或相对 omni 工作区的路径）或 http/https 图片 URL；仅接受 PNG/JPEG/WebP，单张 ≤4 MiB、单条回复最多 16 张且合计 ≤16 MiB。一次只传一张，可多次调用累积；图片在本条回复前发送，最终回复文本作为配文继续发送；发送后即消费，10 分钟未发送自动失效。",
     schema: {

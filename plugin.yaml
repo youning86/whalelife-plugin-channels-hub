@@ -1,7 +1,7 @@
 id: channels-hub
 name: 消息渠道中心
 description: 集中管理 QQ、QQ 官方机器人、KOOK、飞书、Telegram、Discord 等消息渠道子插件；消息过滤、白名单、群聊触发与主动插话 Router、限频、历史上下文与权限档位统一由父插件处理。
-version: 0.1.0
+version: 0.1.1
 apiVersion: "1.0.0"
 depends: [web, tools]
 optionalDepends: [omni]

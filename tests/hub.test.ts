@@ -29,6 +29,14 @@ function event(overrides: Partial<HubInboundEvent> = {}): HubInboundEvent {
   };
 }
 
+/** 消息渠道中心工具的预期错误应返回 { ok:false, error }，而不是向宿主抛异常。 */
+async function expectToolError(run: () => unknown, pattern: RegExp): Promise<Record<string, any>> {
+  const result = await Promise.resolve(run()) as Record<string, any> | undefined;
+  assert.equal(result?.ok, false, "工具错误应返回 ok:false 而不是抛出异常");
+  assert.match(String(result?.error ?? ""), pattern);
+  return result!;
+}
+
 test("单聊放行：生成 direct peer、senderProfile 并累计统计", async () => {
   const hub = new Hub({ settings: settingsWith(), now: () => NOW });
   const result = await hub.ingest(event());
@@ -1002,13 +1010,13 @@ test("channels_hub_reply_mode 工具：仅 auto 策略生效，按当前渠道�
   assert.deepEqual(synthCalls, ["工具选了语音"]);
 
   // 非 auto 策略拒绝
-  await assert.rejects(
+  await expectToolError(
     () => tool.run({ mode: "voice" }, { id: "s-tg", channel: "hub-telegram", account: "acc", peer: "direct:1" }),
     /不是「自主选择/,
   );
   // 非法参数 / 非渠道会话
-  await assert.rejects(() => tool.run({ mode: "image" }, { id: "s-tool", channel: "hub-qq", account: "acc", peer: "direct:100" }), /只支持 text 或 voice/);
-  await assert.rejects(() => tool.run({ mode: "text" }, { id: "web-session", channel: "web" }), /不在消息渠道会话中/);
+  await expectToolError(() => tool.run({ mode: "image" }, { id: "s-tool", channel: "hub-qq", account: "acc", peer: "direct:100" }), /只支持 text 或 voice/);
+  await expectToolError(() => tool.run({ mode: "text" }, { id: "web-session", channel: "web" }), /不在消息渠道会话中/);
 });
 
 test("prepareOutbound：Agent 排队图片随本条回复发送，与文字/语音/长回复图片组合并受张数与大小限制", async () => {
@@ -1139,12 +1147,12 @@ test("channels_hub_send_image 工具：本地路径/omni 工作区相对路径/U
     assert.equal(plan.images?.[0].base64, Buffer.from(PNG_1X1).toString("base64"));
     assert.equal(plan.images?.[1].filename, "demo.png");
 
-    await assert.rejects(() => tool.run({ path: badFile }, session), /仅接受 PNG \/ JPEG \/ WebP/);
-    await assert.rejects(() => tool.run({ path: bigFile }, session), /4 MiB/);
-    await assert.rejects(() => tool.run({ path: "../escape.png" }, session), /相对路径不能超出 omni 工作区/);
-    await assert.rejects(() => tool.run({ path: absFile, url: "https://example.com/x.png" }, session), /必须且只能提供一个/);
-    await assert.rejects(() => tool.run({}, session), /必须且只能提供一个/);
-    await assert.rejects(() => tool.run({ path: absFile }, { id: "web", channel: "web" }), /不在消息渠道会话中/);
+    await expectToolError(() => tool.run({ path: badFile }, session), /仅接受 PNG \/ JPEG \/ WebP/);
+    await expectToolError(() => tool.run({ path: bigFile }, session), /4 MiB/);
+    await expectToolError(() => tool.run({ path: "../escape.png" }, session), /相对路径不能超出 omni 工作区/);
+    await expectToolError(() => tool.run({ path: absFile, url: "https://example.com/x.png" }, session), /必须且只能提供一个/);
+    await expectToolError(() => tool.run({}, session), /必须且只能提供一个/);
+    await expectToolError(() => tool.run({ path: absFile }, { id: "web", channel: "web" }), /不在消息渠道会话中/);
 
     // URL 返回非图片内容被拒绝
     const env2 = fakeContext();
@@ -1152,7 +1160,7 @@ test("channels_hub_send_image 工具：本地路径/omni 工作区相对路径/U
       fetch: async () => bytesResponse(Buffer.from("GIF89a"), 200, { "content-type": "image/gif" }),
     });
     const urlTool = env2.tools.find((item) => item.name === "channels_hub_send_image")!;
-    await assert.rejects(
+    await expectToolError(
       () => urlTool.run({ url: "https://example.com/fake.png" }, { ...session, id: "s-url-bad", peer: "direct:102" }),
       /仅接受 PNG \/ JPEG \/ WebP/,
     );
@@ -1163,7 +1171,7 @@ test("channels_hub_send_image 工具：本地路径/omni 工作区相对路径/U
     const disabledHub = new Hub({ settings: disabled, now: () => NOW });
     const env3 = fakeContext();
     registerTools(env3.ctx, disabledHub, { workspaceRoot: async () => dir });
-    await assert.rejects(
+    await expectToolError(
       () => env3.tools.find((item) => item.name === "channels_hub_send_image")!.run({ path: absFile }, { ...session, id: "s-off" }),
       /已停用/,
     );
@@ -1293,13 +1301,13 @@ test("channels_hub_mute 工具：仅管理员在群聊会话可调用；默认�
   const second = await tool.run({ minutes: 30 }, adminSession);
   assert.equal(second.minutes, 30, "显式 minutes 覆盖默认时长");
   assert.equal(Date.parse(second.until) - Date.parse(second.startedAt), 30 * 60_000);
-  await assert.rejects(() => tool.run({}, { ...adminSession, sender: "u1" }), /只有管理员/);
-  await assert.rejects(() => tool.run({}, { ...adminSession, sender: "" }), /只有管理员/);
-  await assert.rejects(() => tool.run({}, { id: "s-web", channel: "web" }), /不在消息渠道会话中/);
-  await assert.rejects(() => tool.run({ minutes: 0 }, adminSession), /1–1440/);
-  await assert.rejects(() => tool.run({ minutes: 1441 }, adminSession), /1–1440/);
-  await assert.rejects(() => tool.run({ minutes: 1.5 }, adminSession), /1–1440/);
-  await assert.rejects(() => tool.run({}, { ...adminSession, peer: "direct:u1" }), /只支持群聊/);
+  await expectToolError(() => tool.run({}, { ...adminSession, sender: "u1" }), /只有管理员/);
+  await expectToolError(() => tool.run({}, { ...adminSession, sender: "" }), /只有管理员/);
+  await expectToolError(() => tool.run({}, { id: "s-web", channel: "web" }), /不在消息渠道会话中/);
+  await expectToolError(() => tool.run({ minutes: 0 }, adminSession), /1–1440/);
+  await expectToolError(() => tool.run({ minutes: 1441 }, adminSession), /1–1440/);
+  await expectToolError(() => tool.run({ minutes: 1.5 }, adminSession), /1–1440/);
+  await expectToolError(() => tool.run({}, { ...adminSession, peer: "direct:u1" }), /只支持群聊/);
   const status = await hub.status();
   assert.equal(status.mutes.length, 1);
   assert.equal(status.mutes[0].minutes, 30);
@@ -1608,6 +1616,47 @@ test("channels_hub_quote_reply 工具：Agent 显式请求私聊引用回复只�
   const next = await hub.prepareOutbound({ ...base, text: "下一条" });
   assert.equal(next.quote, undefined, "引用标记用后即消");
 
-  await assert.rejects(() => tool.run({}, { id: "web", channel: "web" }), /不在消息渠道会话中/);
-  await assert.rejects(() => tool.run({}, { id: "s-no-channel" }), /不在消息渠道会话中/);
+  await expectToolError(() => tool.run({}, { id: "web", channel: "web" }), /不在消息渠道会话中/);
+  await expectToolError(() => tool.run({}, { id: "s-no-channel" }), /不在消息渠道会话中/);
+});
+
+test("工具预期错误不向宿主抛出：只返回 {ok:false,error}，之后状态与其它渠道工具仍可用", async () => {
+  const hub = new Hub({ settings: settingsWith({ ttsMode: "off" }), now: () => NOW });
+  const env = fakeContext();
+  registerTools(env.ctx, hub, { workspaceRoot: async () => process.cwd() });
+  const findTool = (name: string) => {
+    const tool = env.tools.find((item) => item.name === name);
+    assert.ok(tool, `应注册 ${name}`);
+    return tool;
+  };
+  const qqSession = { id: "s-tool-errors", channel: "hub-qq", account: "acc", peer: "direct:100", sender: "200" };
+  const webSession = { id: "web-session", channel: "web" };
+
+  // 复现管理员反馈 1：不存在的图片路径，不应让父插件/子插件故障
+  const missing = await expectToolError(
+    () => findTool("channels_hub_send_image").run({ path: "absent-test-image.png" }, qqSession),
+    /文件不存在或无法访问/,
+  );
+  assert.equal("queued" in missing, false, "失败时不入队图片");
+  const normalPlan = await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "direct:100", sessionId: "s-tool-errors", text: "仍然可以回复" });
+  assert.deepEqual(normalPlan, { text: "仍然可以回复" });
+
+  // 复现管理员反馈 2/3：网页会话单独调用 quote_reply / reply_mode，应返回失败回执
+  await expectToolError(() => findTool("channels_hub_quote_reply").run({}, webSession), /不在消息渠道会话中/);
+  await expectToolError(() => findTool("channels_hub_reply_mode").run({ mode: "text" }, webSession), /不在消息渠道会话中/);
+
+  // 其余工具错误同样只返回回执
+  await expectToolError(() => findTool("channels_hub_mute").run({}, webSession), /不在消息渠道会话中/);
+  await expectToolError(() => findTool("channels_hub_mute").run({ minutes: 0 }, { ...qqSession, peer: "group:g1:200" }), /1–1440/);
+  await expectToolError(() => findTool("channels_hub_send_image").run({}, qqSession), /必须且只能提供一个/);
+
+  // 出错之后：状态工具仍可用、渠道回复/引用等正常功能不受影响
+  const status = await findTool("channels_hub_status").run({}, webSession);
+  assert.ok(status && typeof status === "object" && Array.isArray((status as any).adapters));
+  const quote = await findTool("channels_hub_quote_reply").run({}, qqSession);
+  assert.equal(quote.ok, true);
+  const quotedPlan = await hub.prepareOutbound({ channel: "qq", account: "acc", peer: "direct:100", sessionId: "s-tool-errors", text: "引用回复" });
+  assert.deepEqual(quotedPlan, { text: "引用回复", quote: true });
+  const after = await findTool("channels_hub_status").run({}, webSession) as any;
+  assert.equal(after.stats.dispatched, 0);
 });

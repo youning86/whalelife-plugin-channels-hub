@@ -23,6 +23,7 @@
   - **群聊软黑名单（防频繁 @ 刷屏）**：同一渠道 + 机器人账号下，一个非管理员账号在任意群聊 **60 秒内明确 @ 机器人次数严格超过阈值**（设置页「软黑名单：每分钟 @ 机器人次数阈值」，默认 3，即 60 秒内第 4 条；0 关闭）时，自动加入软黑名单 **20 分钟**（`softBlacklistMinutes` 可调 1–1440 分钟）。软黑名单期间降低触发频率：该账号未 @ 消息不触发主动插话；@ 消息每隔冷却秒数（`softBlacklistCooldownSec`，默认 60 秒，5–3600）最多触发一次，其余消息不触发但正文仍正常记入群历史缓存（`soft_blacklisted`、`observed: true`，不进入主动插话 Router、不签发 collect 票据、不下载附件）；期间该账号触发的回复一律不引用原消息（`quote=false`，Agent 显式 `channels_hub_quote_reply` 仍可覆盖），其他账号与管理员不受影响。软黑名单按「渠道 + 机器人账号 + 发送者账号」跨群生效，到期自动解除（不进主动插话 Router、不加黑名单名单字段，状态通过 `Hub.status().softBlacklist` 暴露）；
   - **默认引用策略由策略复选框「群聊被 @ 时引用原消息」（`quoteOnMention`，默认勾选）决定**：宿主会自动把入站消息 ID 作为 `replyTo` 传给适配器；私聊（`direct:`）默认直接发送并去掉该引用；群聊中只有明确 @ 机器人触发（平台 @ 实体/标记/手打 @ 机器人名，`atMentioned=true`）**且 `quoteOnMention=true`** 的消息默认保留引用（引用/@ 原消息）；取消该复选框后，@ 触发的回复也默认直发不引用。无论开关如何，回复机器人消息、开头称呼机器人名、未 @ 全量消息触发的回复，以及群聊 **L2 Router 主动插话** 都默认直发不引用。父插件对这些默认直发的群聊回复在派发时打上一次性 `plan.quote=false`（QQ/QQ 官方机器人/KOOK/飞书/Telegram/Discord 统一在 `outgoingMessageFor` 处理）；只有 Agent 需要明确引用/回复某条原消息时调用 `channels_hub_quote_reply`，显式 `plan.quote=true` 才保留引用（优先级最高，不受复选框影响；一次性，10 分钟未消费自动过期）；
   - **长回复转图片（防刷屏）**：出站前若回复字符数严格超过 `longReplyToImageThreshold` 且渠道开启 `longReplyToImage`，父插件用内置纯 Node 渲染器把回复排成白底长图 PNG（自动换行、Markdown 轻量降噪、超高自动分页），子插件按平台发送图片；可配置只发图片或同时发送文字版；渲染失败自动回退普通文本/TTS 流程；与 Agent 主动排队的图片合并（合计不超过 16 张，自动分页优先保留）；
+  - **工具错误约定**：所有工具（`channels_hub_status` / `channels_hub_reply_mode` / `channels_hub_quote_reply` / `channels_hub_mute` / `channels_hub_send_image`）的可预期错误（参数非法、不在消息渠道会话、图片不存在或格式/大小不符、非管理员、渠道停用等）统一返回 `{ "ok": false, "error": "…" }` 回执，**不向宿主抛异常**，避免单次工具调用失败被宿主判定为插件故障而切割父/子插件；出错后状态查询与其他渠道工具仍可正常使用。
   - 总览页与只读状态工具。
 - **子插件** 只做各自平台的协议收发与原始内容归一化：
   - `sub/qq`：QQ（OneBot 11，正向 WebSocket，对接 SnowLuma 等实现）
@@ -577,15 +578,15 @@ whalelife-plugin-channels-hub/
 
 ```bash
 npm run check        # tsc --noEmit（需要本地 devDependencies：@types/node、typescript）
-npm test             # 171 项单元测试：父插件策略/账号覆盖/渠道级即时开关/长回复转图片/文字转 PNG 渲染/omni 音频与文件视频处理/媒体缓存回退/人格路由/L2主动插话 Router/Hub/媒体/入站清洗/引用与触发/撤回清理/可观测性统计/子运行时/页面（含左侧竖排标签与渠道隐藏） + 六个子插件多账号配置、渠道开关、协议、附件、图片出站、视频下载与 TTS 计划
+npm test             # 172 项单元测试：父插件策略/账号覆盖/渠道级即时开关/长回复转图片/文字转 PNG 渲染/omni 音频与文件视频处理/媒体缓存回退/人格路由/L2主动插话 Router/Hub/媒体/入站清洗/引用与触发/撤回清理/可观测性统计/子运行时/页面（含左侧竖排标签与渠道隐藏） + 六个子插件多账号配置、渠道开关、协议、附件、图片出站、视频下载与 TTS 计划
 npm run test:linux   # 构建 Dockerfile.test（node:24-alpine）并在容器内跑同一套单元测试
 npm run test:docker  # 真实 WhaleLife Linux 镜像端到端测试（父插件 + QQ 子插件 + 假 omni 听说读写可选服务）
 ```
 
 当前环境实测结果：
 
-- Windows Node 24.19：`npm run check` 通过；`npm test` **171/171 通过**。
-- Linux `node:24-alpine`：`npm run test:linux` **171/171 通过**。
+- Windows Node 24.19：`npm run check` 通过；`npm test` **172/172 通过**。
+- Linux `node:24-alpine`：`npm run test:linux` **172/172 通过**。
 - 真实 WhaleLife 镜像（`docker.lan/whalelife:latest`，0.1.25）：`npm run test:docker` 通过，验证了：
   - 父插件 `channels-hub`、子插件 `channels-hub/qq`、假 `omni`（听说读写）可选服务插件同时 `active`；
   - 子插件通过纯数据 RPC 调用父插件 `channels-hub` 服务（`policy` / `ingest` / `submit` / `prepareOutbound` / `reportAdapter`）；
