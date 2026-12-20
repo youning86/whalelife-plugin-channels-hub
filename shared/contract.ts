@@ -71,6 +71,11 @@ export type ChannelPolicy = {
   quoteOnMention: boolean;
   /** 群聊会话归属：每位成员独立会话，还是整群共用一个会话。 */
   groupSession: GroupSession;
+  /**
+   * 跟随宿主当前会话（与 Web 共用当前选择）：开启后，每条新入站消息派发前都会把该 peer 的渠道路由绑定或重绑到宿主当前会话；
+   * Web 切换会话只影响下一条新消息，已开始的回复留在原会话。默认关闭，保持每个 peer 独立的渠道会话。
+   */
+  followCurrentSession: boolean;
   /** 直接回传给宿主渠道适配器的权限档位。 */
   permission: Permission;
   /** 消息路由到的人格：'active' 跟随宿主当前人格；其它值必须是宿主中存在的人格 ID。 */

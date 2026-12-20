@@ -228,10 +228,15 @@ export function fakeContext(overrides: Record<string, any> = {}) {
     warn(message: string, detail?: unknown) { logs.push({ level: "warn", message, detail }); },
     error(message: string, detail?: unknown) { logs.push({ level: "error", message, detail }); },
   };
+  const sessionStore = { current: "s1", list: [{ id: "s1" }] as Array<{ id?: string }> };
   const ctx: any = {
     apiVersion: "1.0.0",
     logger,
     signal: controller.signal,
+    sessions: {
+      async current() { return sessionStore.current; },
+      async list() { return sessionStore.list.slice(); },
+    },
     config: {
       async read(file = "config.json") { return savedConfig[file] ?? {}; },
       async save(file: string, value: any) { savedConfig[file] = JSON.parse(JSON.stringify(value)); },
@@ -262,11 +267,46 @@ export function fakeContext(overrides: Record<string, any> = {}) {
       supportsActivePersona: true as const,
       register(adapter: any) {
         registeredAdapters.push(adapter);
-        const handle = {
+        const handle: any = {
           supportsImageInput: true as const,
+          supportsSenderProfile: true as const,
           disposed: false,
+          routes: new Map<string, string>(),
+          bindCalls: [] as Array<{ peer: string; sessionId: string }>,
+          rebindCalls: [] as Array<{ peer: string; expectedSessionId: string | null; sessionId?: string }>,
+          contextCalls: [] as string[],
           receiveCalls: [] as any[],
-          async receive(message: any, options?: any) { handle.receiveCalls.push({ message, options }); return { status: "sent", sessionId: "s1", deliveryId: "d1" }; },
+          async bind(peer: string, sessionId: string) {
+            handle.bindCalls.push({ peer, sessionId });
+            if (typeof sessionId !== "string" || !sessionId.trim()) throw new Error("会话 ID 无效");
+            const previous = handle.routes.get(peer);
+            if (previous !== undefined) {
+              if (previous === sessionId) return previous;
+              throw new Error("bind 不支持迁移已绑定路由，请显式 rebind");
+            }
+            handle.routes.set(peer, sessionId);
+            return sessionId;
+          },
+          async rebind(peer: string, options: any) {
+            handle.rebindCalls.push({ peer, ...options });
+            const previous = handle.routes.get(peer) ?? null;
+            if (!options || options.expectedSessionId !== previous) throw new Error("渠道绑定已改变，预期的前一会话不匹配");
+            const next = typeof options.sessionId === "string" && options.sessionId ? options.sessionId : "ch_rebind_" + handle.rebindCalls.length;
+            handle.routes.set(peer, next);
+            return next;
+          },
+          async context(peer: string) {
+            handle.contextCalls.push(peer);
+            const id = handle.routes.get(peer);
+            if (!id) throw new Error("渠道尚未绑定会话");
+            return { id, sessionId: id };
+          },
+          async receive(message: any, options?: any) {
+            handle.receiveCalls.push({ message, options });
+            // 模拟宿主首次 receive 自动建立渠道独立会话 ch_*；已绑定时沿用当前绑定。
+            if (!handle.routes.has(message.peer)) handle.routes.set(message.peer, "ch_" + (handle.routes.size + 1));
+            return { status: "sent", sessionId: handle.routes.get(message.peer), deliveryId: "d1" };
+          },
           dispose() { handle.disposed = true; },
         };
         handles.push(handle);
@@ -277,7 +317,7 @@ export function fakeContext(overrides: Record<string, any> = {}) {
   };
   return {
     ctx, controller, pages, apis, tools, provided, emitted, handlers, savedConfig,
-    registeredAdapters, handles, cleanups, logs, logger,
+    registeredAdapters, handles, cleanups, logs, logger, sessionStore,
     async fire(event: string, payload: any) {
       for (const handler of handlers.get(event) ?? []) await handler(payload);
     },

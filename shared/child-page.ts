@@ -149,6 +149,13 @@ function eventsRows(events: any): string {
     "</td><td>" + escapeHtml(event.detail ?? "") + "</td></tr>").join("");
 }
 
+function bindingText(binding: any): string {
+  if (!binding || typeof binding !== "object" || !binding.state || binding.state === "off") return "";
+  if (binding.state === "ready") return "（已绑定 " + esc(binding.sessionId || "") + "）";
+  if (binding.state === "waiting") return "（等待下一条消息）";
+  return "（" + esc(binding.error || binding.state) + "）";
+}
+
 function statusRows(accounts: any[]): string {
   if (!Array.isArray(accounts) || !accounts.length) return "<tr><td colspan=\"7\" class=\"muted\">还没有账号。点击下方「添加账号」并保存。</td></tr>";
   return accounts.map((account: any) => {
@@ -157,6 +164,7 @@ function statusRows(accounts: any[]): string {
       account.permission ? "权限 " + esc(account.permission) : "",
       account.persona ? "人格 " + esc(account.persona) : "",
       account.registered ? "已注册适配器" : "未注册适配器",
+      account.followCurrentSession ? "跟随当前会话" + bindingText(account.binding) : "",
     ].filter(Boolean).join(" · ");
     return "<tr><td><code>" + esc(account.id ?? "—") + "</code></td><td>" + esc(account.state || "未知") +
       "<div class=\"hint\">" + esc(account.detail || "") + "</div></td><td>" + esc(account.identity || "—") +
@@ -195,11 +203,17 @@ function scriptFor(options: ChildPageOptions): string {
     "  return events.map((event) => '<tr><td>' + esc(String(event.at || '').replace('T', ' ').slice(0, 19)) + '</td><td>' + esc(event.kind) +",
     "    '</td><td>' + esc(event.who) + '</td><td>' + esc(event.text) + '</td><td>' + esc(event.detail || '') + '</td></tr>').join('');",
     "}",
+    "function bindingText(binding) {",
+    "  if (!binding || typeof binding !== 'object' || !binding.state || binding.state === 'off') return '';",
+    "  if (binding.state === 'ready') return '（已绑定 ' + esc(binding.sessionId || '') + '）';",
+    "  if (binding.state === 'waiting') return '（等待下一条消息）';",
+    "  return '（' + esc(binding.error || binding.state) + '）';",
+    "}",
     "function statusRows(accounts) {",
     "  if (!Array.isArray(accounts) || !accounts.length) return '<tr><td colspan=\"7\" class=\"muted\">还没有账号。点击下方「添加账号」并保存。</td></tr>';",
     "  return accounts.map((account) => {",
     "    const counts = account.counts || {};",
-    "    const meta = [account.permission ? '权限 ' + esc(account.permission) : '', account.persona ? '人格 ' + esc(account.persona) : '', account.registered ? '已注册适配器' : '未注册适配器'].filter(Boolean).join(' · ');",
+    "    const meta = [account.permission ? '权限 ' + esc(account.permission) : '', account.persona ? '人格 ' + esc(account.persona) : '', account.registered ? '已注册适配器' : '未注册适配器', account.followCurrentSession ? '跟随当前会话' + bindingText(account.binding) : ''].filter(Boolean).join(' · ');",
     "    return '<tr><td><code>' + esc(account.id || '—') + '</code></td><td>' + esc(account.state || '未知') + '<div class=\"hint\">' + esc(account.detail || '') +",
     "      '</div></td><td>' + esc(account.identity || '—') + '</td><td>' + meta + '</td><td>收到 ' + Number(counts.received || 0) + ' · 放行 ' + Number(counts.dispatched || 0) +",
     "      ' · 过滤 ' + Number(counts.dropped || 0) + ' · 失败 ' + Number(counts.failed || 0) + '</td><td>' + esc(account.lastError || '') + '</td><td><code>' + esc(account.adapterId || '—') + '</code></td></tr>';",

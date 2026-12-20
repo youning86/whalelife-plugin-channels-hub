@@ -48,11 +48,26 @@ export type HostChannelAdapter = {
   send(message: HostOutgoingMessage, options: { signal: AbortSignal }): Promise<void>;
 };
 
+export type HostChannelRebindOptions = { expectedSessionId: string | null; sessionId?: string };
+export type HostChannelRouteContext = { id?: string };
+
 export type HostChannelHandle = {
   readonly supportsImageInput?: true;
   readonly supportsSenderProfile?: true;
   receive(message: HostIncomingMessage, options?: { signal?: AbortSignal }): Promise<any>;
   dispose(): void;
+  /** 可选：把该 peer 的路由首次绑定到已有会话（宿主渠道公开接口；旧宿主可能没有）。 */
+  bind?(peer: string, sessionId: string): Promise<string>;
+  /** 可选：显式把该 peer 的已有路由迁移到别的会话，必须带预期旧会话 ID。 */
+  rebind?(peer: string, options: HostChannelRebindOptions): Promise<string>;
+  /** 可选：读取该 peer 当前绑定的上下文（含会话 ID）。 */
+  context?(peer: string): Promise<HostChannelRouteContext | null | undefined>;
+};
+
+/** 宿主会话服务的只读部分（用于跟随当前会话）；旧宿主可能没有。 */
+export type HostSessionsService = {
+  current?(): Promise<string>;
+  list?(): Promise<Array<{ id?: string }>>;
 };
 
 export type ChannelService = {
@@ -92,6 +107,8 @@ export type BaseContext = {
   provide(name: string, value: unknown): void;
   /** 宿主公开的人格列表（只读）；用于渠道/账号级人格路由下拉与保存校验。 */
   personas?: { list(): Promise<Array<{ id: string; name?: string }>> };
+  /** 宿主会话服务（可选）：跟随当前会话时读取 Web 共享的 current_session。 */
+  sessions?: HostSessionsService;
   /** 读取其他插件提供的服务；strict=false 时缺失返回 undefined。 */
   get<T = any>(name: string, strict?: boolean): T | undefined;
   /** 可选服务订阅（旧宿主可能没有）：用于 omni（听说读写）等 ASR、TTS、文件视频读取提供者。 */

@@ -8,6 +8,7 @@
  * 过滤、白名单、群历史、限频、permission、ASR/TTS、文件/视频处理都在父插件；
  * 子插件只按平台协议收集原始媒体与发送文本/语音。
  */
+import { createHash } from "node:crypto";
 import {
   HUB_EVENT_POLICY_CHANGED,
   adapterIdFor,
@@ -79,6 +80,16 @@ function safeAccount(value: unknown): string {
   return account || "default";
 }
 
+export type BindingState = {
+  state: "off" | "waiting" | "ready" | "unsupported" | "error";
+  sessionId?: string;
+  error?: string;
+};
+
+type FollowReservation = { sessionId: string; release: () => void };
+
+const BIND_MIGRATION_ERROR = /bind 不支持迁移已绑定路由|渠道绑定的会话已删除/;
+
 export class ChannelChild {
   ctx: ChannelChildContext;
   hub: HubApi;
@@ -92,6 +103,10 @@ export class ChannelChild {
   permission: Permission | null = null;
   /** 当前注册到宿主的角色路由：'active' 跟随当前人格，或固定人格 ID。 */
   personaBinding: string | null = null;
+  /** 是否跟随宿主当前会话（父插件策略 followCurrentSession）。 */
+  followCurrentSession = false;
+  /** 跟随当前会话的绑定状态，供子插件状态页展示。 */
+  bindingState: BindingState = { state: "off" };
   state = "idle";
   detail = "";
   identity = "";
@@ -99,6 +114,10 @@ export class ChannelChild {
   counts = { received: 0, dispatched: 0, dropped: 0, failed: 0 };
   events: ChildEvent[] = [];
   #closed = false;
+  /** 串行化绑定/重绑操作，避免同一账号下多条消息并发切换渠道路由。 */
+  #bindingQueue: Promise<void> = Promise.resolve();
+  /** 正在接收/生成回复的 peer；用于在切换当前会话时保护原会话中的在途消息（与官方 QQ 插件 incomingBindings 同义）。 */
+  #incomingBindings = new Map<string, { sessionId: string; count: number }>();
 
   constructor(ctx: ChannelChildContext, hub: HubApi, options: ChannelChildOptions) {
     this.ctx = ctx;
@@ -138,7 +157,15 @@ export class ChannelChild {
     const policy = await this.hub.policy(this.channel, this.account);
     const wanted: Permission = policy.enabled ? policy.permission : "off";
     const wantedPersona = typeof policy.persona === "string" && policy.persona ? policy.persona : "active";
-    if (wanted !== this.permission || wantedPersona !== this.personaBinding || !this.handle) await this.registerAdapter();
+    const wantedFollow = policy.followCurrentSession === true;
+    if (wanted !== this.permission || wantedPersona !== this.personaBinding || !this.handle) {
+      await this.registerAdapter();
+      return;
+    }
+    if (wantedFollow !== this.followCurrentSession) {
+      this.followCurrentSession = wantedFollow;
+      this.bindingState = wantedFollow ? this.#initialBindingState() : { state: "off" };
+    }
   }
 
   /** 释放旧适配器并按父插件当前账号策略重新注册；账号、适配器 ID 保持稳定，人格路由可随策略切换。 */
@@ -146,6 +173,8 @@ export class ChannelChild {
     this.disposeHandle();
     if (this.#closed) return;
     this.personaBinding = null;
+    this.followCurrentSession = false;
+    this.bindingState = { state: "off" };
     if (!this.enabled) {
       this.permission = null;
       return;
@@ -169,14 +198,116 @@ export class ChannelChild {
       };
       if (persona === "active") adapter.personaMode = "active";
       else adapter.persona = persona;
-      this.handle = this.ctx.channels.register(adapter);
+      const handle = this.ctx.channels.register(adapter);
+      this.handle = handle;
       this.permission = permission;
       this.personaBinding = persona;
       this.lastError = "";
+      this.followCurrentSession = policy.followCurrentSession === true;
+      this.bindingState = this.followCurrentSession ? this.#initialBindingState() : { state: "off" };
+      if (this.bindingState.state === "unsupported") this.ctx.logger.error(this.bindingState.error ?? "无法跟随当前会话", { channel: this.channel, account: this.account });
     } catch (error: any) {
       this.lastError = "注册渠道失败：" + String(error?.message ?? error);
       this.ctx.logger.error(this.lastError, { channel: this.channel, account: this.account });
     }
+  }
+
+  /** 跟随当前会话所需宿主能力是否齐全；不齐全返回可读原因。 */
+  #followUnsupportedReason(): string {
+    if (!this.ctx.sessions || typeof this.ctx.sessions.current !== "function") return "当前宿主不支持宿主会话接口 sessions.current()，无法跟随当前会话；请升级 WhaleLife 或关闭「跟随当前会话」";
+    const handle = this.handle as HostChannelHandle | null;
+    if (!handle || typeof handle.bind !== "function" || typeof handle.rebind !== "function" || typeof handle.context !== "function")
+      return "当前宿主不支持渠道会话绑定接口 bind/rebind/context，无法跟随当前会话；请升级 WhaleLife 或关闭「跟随当前会话」";
+    return "";
+  }
+
+  #initialBindingState(): BindingState {
+    const reason = this.#followUnsupportedReason();
+    return reason ? { state: "unsupported", error: reason } : { state: "waiting" };
+  }
+
+  #bindingFile(peer: string): string {
+    const digest = createHash("sha256").update(JSON.stringify([this.account, peer])).digest("hex");
+    return `session-binding-${digest}.json`;
+  }
+
+  /**
+   * 跟随宿主当前会话（参照官方 QQ 插件）：在派发入站消息前，把该 peer 的渠道路由绑定或重绑到宿主当前会话。
+   *   - 首次使用：handle.bind(peer, current)；
+   *   - 已绑定到旧会话：handle.bind 会拒绝迁移，此时用已保存记录或 handle.context(peer) 取得旧会话 ID，再显式 handle.rebind；
+   *   - 同一 peer 有在途消息（旧会话）且当前会话已切换：拒绝本条，不打断在途回复；等待其结束后下一条再切换；
+   *   - 绑定成功后在 #incomingBindings 登记，直到 receive 完成才释放。
+   */
+  #followCurrentSession(peer: string): Promise<FollowReservation> {
+    const job = this.#bindingQueue.then(async (): Promise<FollowReservation> => {
+      let pendingSessionId: string | undefined;
+      try {
+        if (this.#closed) throw new Error("渠道插件已停止，无法跟随当前会话");
+        const unsupported = this.#followUnsupportedReason();
+        if (unsupported) {
+          this.bindingState = { state: "unsupported", error: unsupported };
+          throw new Error(unsupported);
+        }
+        const sessions = this.ctx.sessions as { current?: () => Promise<string> };
+        const sessionId = await sessions.current!();
+        if (typeof sessionId !== "string" || !sessionId.trim()) throw new Error("宿主当前会话 ID 无效，无法跟随当前会话");
+        const incoming = this.#incomingBindings.get(peer);
+        if (incoming && incoming.sessionId !== sessionId) {
+          pendingSessionId = incoming.sessionId;
+          throw new Error("该渠道会话正在处理当前消息，暂不能切换它的会话；本条未处理，请稍后重试。");
+        }
+        const handle = this.handle as HostChannelHandle;
+        const file = this.#bindingFile(peer);
+        let saved: { sessionId?: string } | null = null;
+        try {
+          const raw: any = await this.ctx.config.read(file);
+          if (raw && typeof raw === "object") {
+            if (raw.version === 1 && typeof raw.sessionId === "string" && raw.sessionId) saved = { sessionId: raw.sessionId };
+            else if (Object.keys(raw).length) this.ctx.logger.warn("会话绑定记录格式无效，已忽略旧记录", { channel: this.channel, account: this.account });
+          }
+        } catch { saved = null; }
+        try {
+          await handle.bind!(peer, sessionId);
+        } catch (error: any) {
+          const message = String(error?.message ?? error);
+          if (!BIND_MIGRATION_ERROR.test(message)) throw error;
+          let previous: string | undefined = saved?.sessionId || undefined;
+          try {
+            const context = await handle.context!(peer);
+            if (context && typeof context.id === "string" && context.id) previous = context.id;
+          } catch { /* 使用已保存的绑定记录兜底 */ }
+          if (!previous) throw new Error("无法确认渠道原会话，未切换当前会话：" + message);
+          await handle.rebind!(peer, { expectedSessionId: previous, sessionId });
+        }
+        if (!saved || saved.sessionId !== sessionId) {
+          try { await this.ctx.config.save(file, { version: 1, sessionId }); }
+          catch (error: any) {
+            this.ctx.logger.warn("保存会话绑定记录失败", { channel: this.channel, account: this.account, error: String(error?.message ?? error) });
+          }
+        }
+        const current = this.#incomingBindings.get(peer);
+        if (current && current.sessionId === sessionId) current.count += 1;
+        else this.#incomingBindings.set(peer, { sessionId, count: 1 });
+        let released = false;
+        const release = () => {
+          if (released) return;
+          released = true;
+          const entry = this.#incomingBindings.get(peer);
+          if (!entry || entry.sessionId !== sessionId) return;
+          entry.count -= 1;
+          if (entry.count <= 0) this.#incomingBindings.delete(peer);
+        };
+        this.bindingState = { state: "ready", sessionId };
+        return { sessionId, release };
+      } catch (error: any) {
+        if (this.bindingState.state !== "unsupported") {
+          this.bindingState = { state: "error", ...(pendingSessionId ? { sessionId: pendingSessionId } : {}), error: String(error?.message ?? error) };
+        }
+        throw error;
+      }
+    });
+    this.#bindingQueue = job.then(() => undefined, () => undefined);
+    return job;
   }
 
   disposeHandle(): void {
@@ -251,11 +382,24 @@ export class ChannelChild {
       this.#event("error", full.senderId, full.text, false, this.lastError);
       return { action: "drop", reason: "failed", error: this.lastError };
     }
+    const message = {
+      ...gate.message,
+      ...(images.length ? { images } : {}),
+    };
+    // 跟随当前会话：派发前把该 peer 的渠道路由绑定/重绑到宿主当前会话；失败则本条不派发（不静默落到别的会话）。
+    let reservation: FollowReservation | undefined;
+    if (this.followCurrentSession) {
+      try {
+        reservation = await this.#followCurrentSession(message.peer);
+      } catch (error: any) {
+        this.counts.failed += 1;
+        this.lastError = "跟随当前会话失败：" + String(error?.message ?? error);
+        this.#event("error", full.senderId, full.text, false, this.lastError);
+        this.ctx.logger.warn("跟随当前会话失败", { channel: this.channel, account: this.account, error: String(error?.message ?? error) });
+        return { action: "drop", reason: "failed", error: this.lastError };
+      }
+    }
     try {
-      const message = {
-        ...gate.message,
-        ...(images.length ? { images } : {}),
-      };
       const result = await handle.receive(message as any, { signal: this.ctx.signal });
       this.counts.dispatched += 1;
       const status = typeof result?.status === "string" ? result.status : "";
@@ -269,6 +413,8 @@ export class ChannelChild {
       this.#event("error", full.senderId, full.text, false, this.lastError);
       this.ctx.logger.warn("宿主处理入站消息失败", { channel: this.channel, error: String(error?.message ?? error) });
       return { action: "dispatch", error: this.lastError };
+    } finally {
+      reservation?.release();
     }
   }
 
@@ -389,6 +535,8 @@ export class ChannelChild {
       permission: this.permission,
       persona: this.handle ? this.personaBinding : null,
       registered: Boolean(this.handle),
+      followCurrentSession: this.followCurrentSession,
+      binding: { ...this.bindingState },
       counts: { ...this.counts },
       events: this.events.map((event) => ({ ...event })),
       lastError: this.lastError,
@@ -398,6 +546,8 @@ export class ChannelChild {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#incomingBindings.clear();
+    this.bindingState = { state: "off" };
     this.disposeHandle();
   }
 }

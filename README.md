@@ -4,6 +4,7 @@
 
 - **多账号**：每个子插件配置使用 `accounts` 列表（`id` + 独立凭据），每个账号各自一条平台连接/客户端，并以相同的 `hub-<渠道>` 渠道 ID + 不同宿主 `account` 注册；父插件按 `(channel, account)` 统一路由策略、人格、限频与统计。旧的单账号扁平配置会自动迁移为一个账号，无需手工重配。
 - **多人格路由**：每个渠道有默认人格路由，可被单个账号覆盖。`persona: "active"` 跟随宿主当前 Web 人格（`personaMode: "active"`）；也可以固定为宿主中存在的人格 ID（注册为 `adapter.persona`）。父插件设置页从 `ctx.personas.list()` 读取候选并校验；策略变更时子插件重注册适配器即时切换。
+- **可选跟随宿主当前会话**：每个渠道/账号可勾选「跟随宿主当前会话（与 Web 共用会话）」，开启后每条新入站消息派发前，子插件参照官方 QQ 插件把该 peer 的渠道路由绑定/重绑到宿主当前会话（`ctx.sessions.current()`）；默认关闭，保持每个 peer 独立的 `ch_*` 会话。Web 切换会话只影响下一条新消息，已开始的回复留在原会话。
 - **父插件 `channels-hub`** 负责平台无关的全部公共处理：
   - 去重、单聊/群聊开关、白名单/黑名单（黑名单优先级最高：命中用户/群聊不管是否 @、是否管理员都直接丢弃，不进历史、不触发主动插话、不下载附件、不调用模型）、管理员白名单/限频例外、群聊 @/回复/称呼触发、群聊历史回溯、关键词/前缀过滤、限频、正文截断、peer 生成、权限档位、账号级策略覆盖、人格路由；L2 Router 默认关闭的**主动插话**（用户启用后配置概率、消息间隔、同群/同发送者冷却）；
   - **统一入站文本清洗**（`shared/text.ts`）：剔除 XML/JSON 卡片载荷、原始 CQ 码、撤回/系统提示与表情码，保留 `[语音]`/`[视频]`/`[文件：…]` 等语义占位；
@@ -233,6 +234,7 @@ whalelife-plugin-channels-hub/
 | `groupRequireMention` | `true` | 群聊只有 @ 机器人的消息才算触发；未 @ 的消息仅进入父插件的群历史环 |
 | `quoteOnMention` | `true` | 设置页复选框「群聊被 @ 时引用原消息」：勾选（默认）时群聊明确 @ 机器人触发的回复默认引用（@）那条原消息；取消时 @ 触发的回复也默认直发不引用。不影响回复/称呼/未 @ 触发、主动插话与私聊（始终默认不引用）；Agent 调用 `channels_hub_quote_reply` 仍可显式要求引用 |
 | `groupSession` | `"member"` | `member`：每位成员独立会话（peer `group:<群>:<发送者>`）；`group`：整群共用一个会话（peer `group:<群>`）。兼容别名 `peerMode`（`member`/`per_member`/`shared`/`group` 等，见下方术语对照） |
+| `followCurrentSession` | `false` | 跟随宿主当前会话（与 Web 共用会话选择）：开启后每条新入站消息派发前，把该 peer 的渠道路由绑定/重绑到宿主 `current_session`；关闭时每个 peer 保持独立 `ch_*` 会话。需要宿主支持 `sessions.current` 与渠道 `bind/rebind/context` |
 | `permission` | `"ask"` | 直接作为宿主渠道适配器的 `permission`：`off` / `ask` / `full` |
 | `persona` | `"active"` | 消息路由人格：`active` 跟随宿主当前 Web 人格；也可填宿主中存在的人格 ID（如 `whale`、`persona_xxx`），保存时校验存在性 |
 | `ttsMode` | `"auto"` | 父插件出站 TTS：`auto` 默认由 Agent 每轮用 `channels_hub_reply_mode({mode:"text"|"voice"})` 自主选择本条文字或语音（不调用默认文字，语音合成失败自动回退文字）；`off` 只发文本；`voice_only` 只发语音（合成失败回退文本）；`voice_and_text` 语音与文本都发 |
@@ -328,6 +330,20 @@ whalelife-plugin-channels-hub/
   - `persona: "<人格 ID>"` → 子插件注册 `adapter.persona = "<人格 ID>"`（不能同时带 `personaMode`），宿主按该固定人格生成；
   - 父插件保存策略时会用 `ctx.personas.list()` 校验所有渠道/账号的人格 ID（`active` 免校验，不存在返回 400）；广播 `policy-changed` 后，子插件发现 `permission` 或人格绑定变化即释放旧句柄并重注册适配器，无需重启插件。
   - 当前宿主渠道契约的人格粒度是 **适配器（渠道账号）级别**：同一 `(channel, account)` 内所有会话共用一个路由（随当前人格或固定人格）。如果同一账号下要让不同群/不同用户走不同固定人格，需要按群/用户再注册虚拟适配器或扩展宿主渠道契约；本插件当前不提供群/用户级人格路由。
+### 跟随当前会话（`followCurrentSession`）
+
+默认每个 `(渠道, 账号, peer)` 由宿主自动生成并持久绑定一个独立的渠道会话 `ch_<hash>`，与 Web 当前会话、其他渠道及其他 peer 互不相通。勾选渠道默认策略或账号覆盖里的「跟随宿主当前会话（与 Web 共用会话）」后，参照官方 QQ 插件的 `runtime.ts`（`syncBindings` / `followCurrentSession`）实现：
+
+- **派发前同步绑定**（`shared/child-runtime.ts` 的 `#followCurrentSession`）：每条通过父插件判定的入站消息，在调用宿主 `handle.receive()` 之前读取 `ctx.sessions.current()`，把该 peer（私聊 `direct:<对话方>`、群聊 `group:<群>` 或 `group:<群>:<发送者>`）的渠道路由绑定到当前会话：
+  - 首次：`handle.bind(peer, 当前会话)`；
+  - 已绑定旧会话：`bind` 会报「不支持迁移已绑定路由」，此时用已保存的 `session-binding-<hash>.json`（保存在子插件 `data/` 下）或 `handle.context(peer).id` 取得旧会话 ID，再显式 `handle.rebind(peer, { expectedSessionId: 旧会话, sessionId: 当前会话 })`；
+  - 绑定成功后保存 `{ version: 1, sessionId }` 记录，并在 `bindingState` 中标记 `ready`。
+- **Web 切换会话只影响下一条新消息**：已开始的回复仍留在原会话；之后到达的消息自动重绑到新的当前会话。当前会话未变时不会重复 `rebind`。
+- **在途保护**：同一 peer 正在处理旧会话的消息时若当前会话已切换，新消息会被暂拒（`跟随当前会话失败：该渠道会话正在处理当前消息，暂不能切换它的会话；本条未处理，请稍后重试。`），不打断在途回复；该轮结束后下一条消息再切换。
+- **失败不静默换会话**：如果绑定/重绑失败、宿主缺少 `sessions.current()` 或句柄缺少 `bind/rebind/context`，本条不会派发（返回 `drop / failed` 并写入子插件状态页），不会悄悄落回旧会话；策略热切换（`plugin:channels-hub:policy-changed`）即时生效，无需重启插件。
+- **范围**：以渠道/账号为单位生效——开启后该账号下**所有**私聊与群聊 peer 都会进入同一个当前会话（适合同一个它与你在 QQ/飞书/网页之间无缝续聊）；群聊的未 @ 消息仍只进父插件群历史环，不进入宿主会话。关闭后不再跟随，但已绑到当前会话的 peer 会停留在最后一次绑定的会话上（渠道层没有「解绑回独立会话」接口）。
+- 子插件状态页在账号的权限/人格旁显示「跟随当前会话」及绑定状态（等待下一条消息 / 已绑定 `<sessionId>` / 失败原因）；子插件设置页本身无需改动。
+
 - 子插件 `data/config.json`（v2）：
 
   ```jsonc
@@ -572,21 +588,21 @@ whalelife-plugin-channels-hub/
 - 入站正文上限由父插件截断到宿主可接受的 15900 字符以内（含群历史前缀与文件/转写文本），不会触发宿主 16000 字符拒绝。
 - 去重、限频计数、群历史、票据、总览统计都在内存中：进程重启/插件重载后清空；群历史最多 50 条/群、2000 个群键，去重最多 5000 条（30 分钟 TTL），限频键最多 5000 个，票据最多 500 张；`data/media/` 的媒体缓存跨重载保留并按 TTL/容量清理。
 - 没有实现投递账本/自动续发：平台发送失败时异常回传给宿主渠道层，宿主会记为投递失败/未知并保留回执；不会自动重发，避免重复消息。
-- 多账号已支持（每个子插件最多 20 个账号，每个账号独立连接/适配器/状态）；人格路由支持渠道默认 + 账号级覆盖（`active` 跟随当前人格或固定人格 ID）。主动插话 Router 已支持默认关闭的间隔/冷却/概率仲裁；群触发支持回复/引用/称呼 Bot 归一与 `quote`/`replyTo`；支持入站噪音清洗、撤回清理、媒体票据/附件数配置、长回复转图片（防刷屏，图片/文字开关与阈值可配）、媒体/ASR/TTS/转图片/重连统计。暂不支持同一账号内按群/用户再切人格、Embedding/SLM 语义仲裁、多角色队列、管理员命令、飞书卡片回调、Discord 交互/线程特殊处理等；Telegram Bot API 不推送撤回事件，因此无 Telegram 撤回清理。
+- 多账号已支持（每个子插件最多 20 个账号，每个账号独立连接/适配器/状态）；人格路由支持渠道默认 + 账号级覆盖（`active` 跟随当前人格或固定人格 ID）；可选「跟随当前会话」（`followCurrentSession`，默认关闭）把渠道 peer 绑定/重绑到 Web 当前会话，切换只影响下一条新消息，在途回复留在原会话。主动插话 Router 已支持默认关闭的间隔/冷却/概率仲裁；群触发支持回复/引用/称呼 Bot 归一与 `quote`/`replyTo`；支持入站噪音清洗、撤回清理、媒体票据/附件数配置、长回复转图片（防刷屏，图片/文字开关与阈值可配）、媒体/ASR/TTS/转图片/重连统计。暂不支持同一账号内按群/用户再切人格、Embedding/SLM 语义仲裁、多角色队列、管理员命令、飞书卡片回调、Discord 交互/线程特殊处理等；Telegram Bot API 不推送撤回事件，因此无 Telegram 撤回清理。
 
 ## 测试与验收
 
 ```bash
 npm run check        # tsc --noEmit（需要本地 devDependencies：@types/node、typescript）
-npm test             # 172 项单元测试：父插件策略/账号覆盖/渠道级即时开关/长回复转图片/文字转 PNG 渲染/omni 音频与文件视频处理/媒体缓存回退/人格路由/L2主动插话 Router/Hub/媒体/入站清洗/引用与触发/撤回清理/可观测性统计/子运行时/页面（含左侧竖排标签与渠道隐藏） + 六个子插件多账号配置、渠道开关、协议、附件、图片出站、视频下载与 TTS 计划
+npm test             # 184 项单元测试：父插件策略/账号覆盖/渠道级即时开关/长回复转图片/文字转 PNG 渲染/omni 音频与文件视频处理/媒体缓存回退/人格路由/跟随当前会话绑定与重绑（默认关闭、首次绑定、rebind 迁移、记录兜底、在途保护、热切换、宿主不支持）/L2主动插话 Router/Hub/媒体/入站清洗/引用与触发/撤回清理/可观测性统计/子运行时/页面（含左侧竖排标签与渠道隐藏） + 六个子插件多账号配置、渠道开关、协议、附件、图片出站、视频下载与 TTS 计划
 npm run test:linux   # 构建 Dockerfile.test（node:24-alpine）并在容器内跑同一套单元测试
 npm run test:docker  # 真实 WhaleLife Linux 镜像端到端测试（父插件 + QQ 子插件 + 假 omni 听说读写可选服务）
 ```
 
 当前环境实测结果：
 
-- Windows Node 24.19：`npm run check` 通过；`npm test` **172/172 通过**。
-- Linux `node:24-alpine`：`npm run test:linux` **172/172 通过**。
+- Windows Node 24.19：`npm run check` 通过；`npm test` **184/184 通过**（含新增的 12 项「跟随当前会话」单测）。
+- Linux `node:24-alpine`：`npm run test:linux` **184/184 通过**（含新增的 12 项「跟随当前会话」单测）。
 - 真实 WhaleLife 镜像（`docker.lan/whalelife:latest`，0.1.25）：`npm run test:docker` 通过，验证了：
   - 父插件 `channels-hub`、子插件 `channels-hub/qq`、假 `omni`（听说读写）可选服务插件同时 `active`；
   - 子插件通过纯数据 RPC 调用父插件 `channels-hub` 服务（`policy` / `ingest` / `submit` / `prepareOutbound` / `reportAdapter`）；
